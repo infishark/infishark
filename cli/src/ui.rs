@@ -525,30 +525,108 @@ pub fn saved_networks(nets: &[SavedNetwork]) {
 }
 
 /// List GATT services and their characteristics.
+/// One characteristic row from `ble gatt enum`, in table order.
+#[derive(Clone)]
+pub(crate) struct GattRow {
+    pub uuid: String,
+    pub handle: u16,
+    pub name: String,
+    pub service: String,
+    pub props: String,
+}
+
+
+pub(crate) fn gatt_rows(services: &[GattService]) -> Vec<GattRow> {
+    let mut out = Vec::new();
+    for s in services {
+        let service = crate::gatt_names::service(&s.uuid)
+            .map(str::to_string)
+            .unwrap_or_else(|| compact_uuid(&s.uuid));
+        for c in &s.characteristics {
+            out.push(GattRow {
+                uuid: c.uuid.clone(),
+                handle: c.handle,
+                name: crate::gatt_names::characteristic(&c.uuid)
+                    .unwrap_or("<unknown>")
+                    .to_string(),
+                service: service.clone(),
+                props: c.properties.join(","),
+            });
+        }
+    }
+    out
+}
+
+fn compact_uuid(uuid: &str) -> String {
+    let Ok(full) = infishark::hex::bluetooth_uuid(uuid) else {
+        return uuid.to_string();
+    };
+    let hex: String = full.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let Some(assigned) = hex.strip_suffix("00001000800000805f9b34fb") else {
+        return full;
+    };
+    let short = assigned.trim_start_matches('0');
+    if short.is_empty() {
+        "0".to_string()
+    } else if short.len() <= 4 {
+        short.to_string()
+    } else {
+        assigned.to_string()
+    }
+}
+
+fn service_heading(s: &GattService) -> String {
+    let name = crate::gatt_names::service(&s.uuid)
+        .map(|n| format!("  {n}"))
+        .unwrap_or_default();
+    format!(
+        "svc {}  [{:#06x}-{:#06x}]{name}",
+        compact_uuid(&s.uuid),
+        s.handle,
+        s.end_handle
+    )
+}
+
 pub fn gatt_services(services: &[GattService]) {
     if services.is_empty() {
         println!("no services");
         return;
     }
+    let mut n = 0usize;
+    let mut sections: Vec<(String, Vec<Vec<String>>)> = Vec::new();
     for s in services {
-        println!(
-            "{}  {}",
-            style(format!("svc {}", s.uuid)).bold(),
-            style(format!("[{:#06x}-{:#06x}]", s.handle, s.end_handle)).dim()
-        );
+        let mut rows = Vec::new();
         for c in &s.characteristics {
-            let props = if c.properties.is_empty() {
-                String::new()
-            } else {
-                format!("  ({})", c.properties.join(","))
-            };
-            println!(
-                "  {}  {}{}",
-                c.uuid,
-                style(format!("{:#06x}", c.handle)).dim(),
-                props
-            );
+            rows.push(vec![
+                n.to_string(),
+                format!("{:#06x}", c.handle),
+                compact_uuid(&c.uuid),
+                c.properties.join(","),
+                crate::gatt_names::characteristic(&c.uuid)
+                    .unwrap_or("<unknown>")
+                    .to_string(),
+            ]);
+            n += 1;
         }
+        sections.push((service_heading(s), rows));
+    }
+    if n == 0 {
+        for (heading, _) in &sections {
+            println!("{}", style(heading).dim());
+        }
+        return;
+    }
+    let header = ["#", "handle", "uuid", "props", "characteristic"];
+    let body: Vec<Vec<String>> = sections.iter().flat_map(|(_, rows)| rows.clone()).collect();
+    let lines = align_table(&header, &body);
+    println!("{}", style(&lines.header).dim());
+    let mut offset = 0;
+    for (heading, rows) in &sections {
+        println!("{}", style(heading).dim());
+        for line in &lines.rows[offset..offset + rows.len()] {
+            println!("{line}");
+        }
+        offset += rows.len();
     }
 }
 
@@ -1211,5 +1289,83 @@ mod prompt_tests {
         crate::signals::RUNNING.store(true, Ordering::SeqCst);
         unsafe { libc::close(master) };
         assert!(crate::signals::is_cancel(&err), "{err:#}");
+    }
+}
+
+#[cfg(test)]
+mod gatt_row_tests {
+    use super::{gatt_rows, service_heading};
+    use infishark::{GattChar, GattService};
+    fn ch(uuid: &str, handle: u16, props: &[&str]) -> GattChar {
+        GattChar {
+            uuid: uuid.into(),
+            handle,
+            properties: props.iter().map(|p| (*p).to_string()).collect(),
+        }
+    }
+    fn sample() -> Vec<GattService> {
+        vec![
+            GattService {
+                uuid: "180f".into(),
+                handle: 12,
+                end_handle: 16,
+                characteristics: vec![
+                    ch("2a19", 14, &["read", "notify"]),
+                    ch("f00d", 16, &["write"]),
+                ],
+            },
+            GattService {
+                uuid: "0000180a-0000-1000-8000-00805f9b34fb".into(),
+                handle: 20,
+                end_handle: 24,
+                characteristics: vec![ch("2a29", 22, &["read"])],
+            },
+        ]
+    }
+
+    #[test]
+    fn rows_follow_service_order_and_keep_names() {
+        let rows = gatt_rows(&sample());
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].uuid, "2a19");
+        assert_eq!(rows[0].name, "Battery Level");
+        assert_eq!(rows[0].service, "Battery");
+        assert_eq!(rows[0].props, "read,notify");
+        assert_eq!(rows[0].handle, 14);
+        assert_eq!(rows[1].uuid, "f00d");
+        assert_eq!(rows[1].name, "<unknown>");
+        assert_eq!(rows[1].service, "Battery");
+        assert_eq!(rows[2].name, "Manufacturer Name String");
+        assert_eq!(rows[2].service, "Device Information");
+    }
+
+    #[test]
+    fn service_heading_names_the_section_and_rows_stay_continuous() {
+        let services = vec![
+            GattService {
+                uuid: "1800".into(),
+                handle: 1,
+                end_handle: 6,
+                characteristics: vec![ch("2a00", 3, &["read"]), ch("2a01", 5, &["read"])],
+            },
+            GattService {
+                uuid: "180f".into(),
+                handle: 15,
+                end_handle: 18,
+                characteristics: vec![ch("2a19", 17, &["read"])],
+            },
+        ];
+        assert_eq!(
+            service_heading(&services[0]),
+            "svc 1800  [0x0001-0x0006]  GAP"
+        );
+        assert_eq!(
+            service_heading(&services[1]),
+            "svc 180f  [0x000f-0x0012]  Battery"
+        );
+        let rows = gatt_rows(&services);
+        assert_eq!(rows[0].service, "GAP");
+        assert_eq!(rows[2].uuid, "2a19");
+        assert_eq!(rows[2].service, "Battery");
     }
 }
