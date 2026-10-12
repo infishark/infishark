@@ -1,13 +1,29 @@
-//! Snapshot the open GATT link and readable identity characteristics.
+//! Profile of an open GATT link: connection parameters, a few well-known
+//! characteristics, and a live count of notifications.
+//!
+//! This is the connected device, not a sniffer. The radio does not see other
+//! devices' packets once the link is up.
+
+use std::io::IsTerminal;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use console::style;
-use crate::gatt_names::sig_uuid16 as uuid16;
-use crate::{signals, ui};
+use infishark::GattNotification;
 
+use crate::gatt_names::sig_uuid16 as uuid16;
+use crate::signals;
+use crate::ui;
+
+/// Identity reads, in display order. Only rows that advertise `read`.
 const IDENTITY: &[u16] = &[
     0x2a00, 0x2a01, 0x2a29, 0x2a24, 0x2a25, 0x2a26, 0x2a27, 0x2a28, 0x2a50, 0x2a19, 0x2a4b,
 ];
+
+const REDRAW: Duration = Duration::from_millis(200);
+const POLL: Duration = Duration::from_millis(200);
+/// Bytes of a notification shown on the traffic line.
+const HEX_CAP: usize = 8;
 
 struct Link {
     addr: String,
@@ -32,22 +48,109 @@ struct Ident {
     error: Option<String>,
 }
 
+struct Traffic {
+    row: Option<usize>,
+    handle: u16,
+    name: String,
+    kind: &'static str,
+    count: u64,
+    last_hex: String,
+}
+
 struct Profile {
     name: String,
     address: String,
     link: Option<Link>,
     identity: Vec<Ident>,
+    traffic: Vec<Traffic>,
+    elapsed: Duration,
 }
 
-pub(crate) fn run(cli: &crate::Cli, dev: &mut infishark::Device) -> Result<()> {
+struct Prepared {
+    profile: Profile,
+    rows: Vec<ui::GattRow>,
+    link_supported: bool,
+}
+
+/// Listen until Ctrl-C, or for `seconds` when that is non-zero.
+///
+/// Ctrl-C during the initial read is a cancel. Ctrl-C during the listen keeps
+/// the last profile. Subscriptions stay enabled, same as `ble gatt subscribe`.
+pub(crate) fn run(cli: &crate::Cli, dev: &mut infishark::Device, seconds: u64) -> Result<()> {
     signals::install_sigint();
     signals::RUNNING.store(true, std::sync::atomic::Ordering::SeqCst);
-    let spinner = ui::Spinner::start("reading profile");
-    let profile = prepare(cli, dev);
-    spinner.stop();
-    let profile = profile?;
+
+    let sp = ui::Spinner::start("reading profile");
+    let prepared = prepare(cli, dev);
+    sp.stop();
+    let Prepared {
+        mut profile,
+        rows,
+        link_supported,
+    } = prepared?;
+    if !link_supported {
+        crate::log::warn("link details need a newer firmware; showing GATT only");
+    }
+
+    if !cli.json {
+        let dwell = if seconds == 0 {
+            "until Ctrl-C".to_string()
+        } else {
+            format!("for {seconds}s (Ctrl-C to stop)")
+        };
+        eprintln!("recon {} {dwell}", style(title(&profile)).bold());
+    }
+
+    let _ = dev.set_read_timeout(POLL);
+    let start = Instant::now();
+    let limit = (seconds > 0).then(|| Duration::from_secs(seconds));
+    let live = !cli.json && std::io::stdout().is_terminal();
+    let mut view = live.then(ui::StatusBlock::new);
+    let mut last_draw: Option<Instant> = None;
+    let mut last_link = Instant::now();
+    paint(&mut view, &mut profile, start, &mut last_draw);
+
+    let result = loop {
+        if !signals::RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
+            break Ok(());
+        }
+        if limit.is_some_and(|lim| start.elapsed() >= lim) {
+            break Ok(());
+        }
+        if link_supported && last_link.elapsed() >= Duration::from_secs(1) {
+            match refresh_link(dev, &mut profile) {
+                Ok(()) => {}
+                Err(infishark::Error::Interrupted) => break Ok(()),
+                // The peer dropped. Keep the profile we already have.
+                Err(e) if e.to_string().contains("not connected") => break Ok(()),
+                Err(_) => {}
+            }
+            last_link = Instant::now();
+        }
+        match dev.poll_notification() {
+            Ok(Some(n)) => apply_note(&mut profile, &rows, &n),
+            Ok(None) => {}
+            Err(infishark::Error::Timeout) | Err(infishark::Error::Json(_)) => {}
+            Err(infishark::Error::Interrupted) => break Ok(()),
+            Err(_) if !signals::RUNNING.load(std::sync::atomic::Ordering::SeqCst) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+        if last_draw.is_none_or(|t| t.elapsed() >= REDRAW) {
+            paint(&mut view, &mut profile, start, &mut last_draw);
+        }
+    };
+
+    if let Err(e) = result {
+        if let Some(v) = view.as_mut() {
+            v.clear();
+        }
+        return Err(e.into());
+    }
+    profile.elapsed = start.elapsed();
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&profile_json(&profile))?);
+    } else if let Some(v) = view.as_mut() {
+        v.draw(&human_lines(&profile));
     } else {
         for line in human_lines(&profile) {
             println!("{line}");
@@ -56,7 +159,37 @@ pub(crate) fn run(cli: &crate::Cli, dev: &mut infishark::Device) -> Result<()> {
     Ok(())
 }
 
-fn prepare(cli: &crate::Cli, dev: &mut infishark::Device) -> Result<Profile> {
+fn paint(
+    view: &mut Option<ui::StatusBlock>,
+    profile: &mut Profile,
+    start: Instant,
+    last_draw: &mut Option<Instant>,
+) {
+    profile.elapsed = start.elapsed();
+    if let Some(v) = view.as_mut() {
+        v.draw(&human_lines(profile));
+        *last_draw = Some(Instant::now());
+    }
+}
+
+fn refresh_link(dev: &mut infishark::Device, profile: &mut Profile) -> infishark::Result<()> {
+    let _ = dev.set_read_timeout(Duration::from_millis(1000));
+    let got = dev.gatt_link();
+    let _ = dev.set_read_timeout(POLL);
+    match got {
+        Ok(v) => {
+            let link = parse_link(&v);
+            if profile.address.is_empty() {
+                profile.address = link.addr.clone();
+            }
+            profile.link = Some(link);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn prepare(cli: &crate::Cli, dev: &mut infishark::Device) -> Result<Prepared> {
     still_running()?;
     let services = match dev.gatt_enum() {
         Ok(s) => s,
@@ -89,6 +222,8 @@ fn prepare(cli: &crate::Cli, dev: &mut infishark::Device) -> Result<Profile> {
         address: link.as_ref().map(|l| l.addr.clone()).unwrap_or_default(),
         link,
         identity: Vec::new(),
+        traffic: Vec::new(),
+        elapsed: Duration::ZERO,
     };
     // Name lookup takes the scan cache lock. Do not hold it across a GATT call.
     if profile.name.is_empty() && !profile.address.is_empty() {
@@ -107,10 +242,13 @@ fn prepare(cli: &crate::Cli, dev: &mut infishark::Device) -> Result<Profile> {
         profile.name = n.value.clone();
     }
 
-    if !link_supported {
-        crate::log::warn("link details need a newer firmware; showing GATT only");
-    }
-    Ok(profile)
+    still_running()?;
+    profile.traffic = subscribe_traffic(cli, dev, &rows)?;
+    Ok(Prepared {
+        profile,
+        rows,
+        link_supported,
+    })
 }
 
 fn still_running() -> Result<()> {
@@ -164,6 +302,42 @@ fn read_identity(
     Ok(out)
 }
 
+fn subscribe_traffic(
+    cli: &crate::Cli,
+    dev: &mut infishark::Device,
+    rows: &[ui::GattRow],
+) -> Result<Vec<Traffic>> {
+    let tokens = vec!["all".to_string()];
+    let sel = match ui::select_gatt(rows, &tokens, ui::GattOp::Subscribe { indicate: false }) {
+        Ok(sel) => sel,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("no notifiable") || msg.contains("no gatt table") {
+                return Ok(Vec::new());
+            }
+            return Err(e);
+        }
+    };
+    let mut traffic = Vec::new();
+    for t in &sel.targets {
+        match dev.gatt_subscribe_at(&t.uuid, t.handle, t.indicate) {
+            Ok(()) => traffic.push(Traffic {
+                row: t.row,
+                handle: t.handle.unwrap_or(0),
+                name: t.name.clone(),
+                kind: if t.indicate { "indicate" } else { "notify" },
+                count: 0,
+                last_hex: String::new(),
+            }),
+            Err(infishark::Error::Interrupted) => {
+                return Err(infishark::Error::Interrupted.into());
+            }
+            Err(e) => crate::report_target_err(cli, t, &short_reason(&e)),
+        }
+    }
+    Ok(traffic)
+}
+
 fn short_reason(e: &infishark::Error) -> String {
     if let infishark::Error::Device { message, .. } = e {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(message) {
@@ -209,6 +383,44 @@ fn parse_link(v: &serde_json::Value) -> Link {
 
 fn u_field(v: &serde_json::Value, key: &str, max: u64) -> u64 {
     v.get(key).and_then(|x| x.as_u64()).unwrap_or(0).min(max)
+}
+
+fn apply_note(profile: &mut Profile, rows: &[ui::GattRow], n: &GattNotification) {
+    if n.handle == 0 {
+        return;
+    }
+    if let Some(t) = profile.traffic.iter_mut().find(|t| t.handle == n.handle) {
+        t.count += 1;
+        t.last_hex = n.hex.clone();
+        t.kind = if n.is_notify { "notify" } else { "indicate" };
+    } else {
+        let found = rows.iter().enumerate().find(|(_, r)| r.handle == n.handle);
+        profile.traffic.push(Traffic {
+            row: found.map(|(i, _)| i),
+            handle: n.handle,
+            name: found
+                .map(|(_, r)| r.name.clone())
+                .unwrap_or_else(|| char_label(&n.characteristic)),
+            kind: if n.is_notify { "notify" } else { "indicate" },
+            count: 1,
+            last_hex: n.hex.clone(),
+        });
+    }
+    if let Some(id) = profile
+        .identity
+        .iter_mut()
+        .find(|r| r.handle == n.handle && r.uuid16 == 0x2a19 && r.error.is_none())
+    {
+        if let Some(b) = first_byte(&n.hex) {
+            id.value = format!("{b}%");
+        }
+    }
+}
+
+fn char_label(uuid: &str) -> String {
+    crate::gatt_names::characteristic(uuid)
+        .unwrap_or("<unknown>")
+        .to_string()
 }
 
 fn has_prop(props: &str, name: &str) -> bool {
@@ -352,6 +564,36 @@ fn trim_number(n: f64) -> String {
         .to_string()
 }
 
+fn dwell_text(elapsed: Duration) -> String {
+    format!("{:.1}s", elapsed.as_secs_f64())
+}
+
+fn human_lines(p: &Profile) -> Vec<String> {
+    let mut lines = vec![style(title(p)).bold().to_string()];
+    if let Some(link) = &p.link {
+        lines.push(format!("{:<8}  {}", "link", link_flags(link)));
+        lines.push(format!(
+            "{:<8}  {}   latency {}   timeout {}   mtu {}",
+            "interval",
+            interval_text(link.interval),
+            link.latency,
+            timeout_text(link.timeout),
+            link.mtu
+        ));
+    }
+    lines.push(String::new());
+    lines.push(style("identity").bold().to_string());
+    lines.extend(identity_lines(&p.identity));
+    lines.push(String::new());
+    lines.push(format!(
+        "{}  {}",
+        style("traffic").bold(),
+        style(dwell_text(p.elapsed)).dim()
+    ));
+    lines.extend(traffic_lines(&p.traffic));
+    lines
+}
+
 fn identity_lines(rows: &[Ident]) -> Vec<String> {
     if rows.is_empty() {
         return vec!["  (none)".into()];
@@ -366,6 +608,94 @@ fn identity_lines(rows: &[Ident]) -> Vec<String> {
             format!("  {:<w$}  {value}", r.label)
         })
         .collect()
+}
+
+fn traffic_lines(traffic: &[Traffic]) -> Vec<String> {
+    if traffic.is_empty() {
+        return vec!["  (quiet)".into()];
+    }
+    let rows = sorted_traffic(traffic);
+    let name_w = rows.iter().map(|t| t.name.len()).max().unwrap_or(0);
+    let count_w = rows
+        .iter()
+        .map(|t| t.count.to_string().len())
+        .max()
+        .unwrap_or(1);
+    rows.into_iter()
+        .map(|t| {
+            let n = match t.row {
+                Some(i) => format!("{i:>3}"),
+                None => "   ".into(),
+            };
+            let hex = if t.count == 0 {
+                String::new()
+            } else {
+                let h = hex_capped(&t.last_hex);
+                if h.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {h}")
+                }
+            };
+            format!(
+                "{n}  {:<name_w$}  {:<9}  {:>count_w$}{hex}",
+                ui::tty_text(&t.name),
+                t.kind,
+                t.count
+            )
+        })
+        .collect()
+}
+
+fn sorted_traffic(traffic: &[Traffic]) -> Vec<&Traffic> {
+    let mut rows: Vec<&Traffic> = traffic.iter().collect();
+    rows.sort_by_key(|t| (t.row.unwrap_or(usize::MAX), t.handle));
+    rows
+}
+
+fn compact_hex(hex: &str) -> String {
+    hex.chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn hex_capped(hex: &str) -> String {
+    let raw = compact_hex(hex);
+    let bytes = raw.len() / 2;
+    let show = bytes.min(HEX_CAP);
+    let mut parts = Vec::with_capacity(show);
+    for i in 0..show {
+        parts.push(&raw[i * 2..i * 2 + 2]);
+    }
+    let mut s = parts.join(" ");
+    if bytes > show {
+        if !s.is_empty() {
+            s.push(' ');
+        }
+        s.push_str("...");
+    }
+    s
+}
+
+fn first_byte(hex: &str) -> Option<u8> {
+    let raw = compact_hex(hex);
+    if raw.len() < 2 {
+        return None;
+    }
+    u8::from_str_radix(&raw[..2], 16).ok()
+}
+
+fn profile_json(p: &Profile) -> serde_json::Value {
+    let traffic = sorted_traffic(&p.traffic);
+    serde_json::json!({
+        "name": p.name,
+        "address": p.address,
+        "seconds": (p.elapsed.as_secs_f64() * 10.0).round() / 10.0,
+        "link": p.link.as_ref().map(link_json),
+        "identity": p.identity.iter().map(ident_json).collect::<Vec<_>>(),
+        "traffic": traffic.iter().copied().map(traffic_json).collect::<Vec<_>>(),
+    })
 }
 
 fn link_json(l: &Link) -> serde_json::Value {
@@ -399,31 +729,14 @@ fn ident_json(r: &Ident) -> serde_json::Value {
     v
 }
 
-fn human_lines(p: &Profile) -> Vec<String> {
-    let mut lines = vec![style(title(p)).bold().to_string()];
-    if let Some(link) = &p.link {
-        lines.push(format!("{:<8}  {}", "link", link_flags(link)));
-        lines.push(format!(
-            "{:<8}  {}   latency {}   timeout {}   mtu {}",
-            "interval",
-            interval_text(link.interval),
-            link.latency,
-            timeout_text(link.timeout),
-            link.mtu
-        ));
-    }
-    lines.push(String::new());
-    lines.push(style("identity").bold().to_string());
-    lines.extend(identity_lines(&p.identity));
-    lines
-}
-
-fn profile_json(p: &Profile) -> serde_json::Value {
+fn traffic_json(t: &Traffic) -> serde_json::Value {
     serde_json::json!({
-        "name": p.name,
-        "address": p.address,
-        "link": p.link.as_ref().map(link_json),
-        "identity": p.identity.iter().map(ident_json).collect::<Vec<_>>(),
+        "n": t.row,
+        "name": t.name,
+        "handle": t.handle,
+        "kind": t.kind,
+        "count": t.count,
+        "hex": compact_hex(&t.last_hex),
     })
 }
 
@@ -434,6 +747,15 @@ mod tests {
     /// Synthetic stand-in. Not a device from a scan.
     const FIXTURE_ADDR: &str = "aa:bb:cc:00:00:01";
 
+    fn row(uuid: &str, handle: u16, name: &str, props: &str) -> ui::GattRow {
+        ui::GattRow {
+            uuid: uuid.into(),
+            handle,
+            name: name.into(),
+            service: String::new(),
+            props: props.into(),
+        }
+    }
 
     #[test]
     fn identity_values_are_words_not_a_dump() {
@@ -488,6 +810,8 @@ mod tests {
                     error: Some(value.into()),
                 },
             ],
+            traffic: Vec::new(),
+            elapsed: Duration::ZERO,
         };
         let shown = human_lines(&profile).join("\n");
         assert!(!shown.contains("]52;c;payload\u{7}"), "{shown:?}");
@@ -518,5 +842,93 @@ mod tests {
         assert_eq!(interval_text(link.interval), "11.25 ms");
         assert_eq!(timeout_text(link.timeout), "720 ms");
         assert_eq!(link_flags(&link), "encrypted, bonded, rssi -62 dBm, key 16");
+    }
+
+    #[test]
+    fn two_hid_reports_tally_by_handle_and_battery_follows_the_note() {
+        let rows = vec![
+            row("2a4d", 20, "Report", "read,write"),
+            row("2a4d", 24, "Report", "read,notify"),
+            row("2a19", 50, "Battery Level", "read,notify"),
+        ];
+        let mut profile = Profile {
+            name: "Example Keyboard".into(),
+            address: FIXTURE_ADDR.into(),
+            link: None,
+            identity: vec![Ident {
+                label: "battery",
+                uuid16: 0x2a19,
+                handle: 50,
+                value: "54%".into(),
+                error: None,
+            }],
+            traffic: vec![
+                Traffic {
+                    row: Some(1),
+                    handle: 24,
+                    name: "Report".into(),
+                    kind: "notify",
+                    count: 0,
+                    last_hex: String::new(),
+                },
+                Traffic {
+                    row: Some(2),
+                    handle: 50,
+                    name: "Battery Level".into(),
+                    kind: "notify",
+                    count: 0,
+                    last_hex: String::new(),
+                },
+            ],
+            elapsed: Duration::ZERO,
+        };
+        apply_note(&mut profile, &rows, &notify(24, "a101"));
+        apply_note(&mut profile, &rows, &notify(24, "a102"));
+        apply_note(&mut profile, &rows, &notify(20, "b1"));
+        apply_note(&mut profile, &rows, &notify(50, "32"));
+        assert_eq!(profile.traffic[0].count, 2);
+        assert_eq!(profile.traffic[0].last_hex, "a102");
+        assert_eq!(
+            profile
+                .traffic
+                .iter()
+                .find(|t| t.handle == 20)
+                .unwrap()
+                .count,
+            1
+        );
+        assert_eq!(profile.traffic[1].count, 1);
+        assert_eq!(profile.identity[0].value, "50%");
+        let text = human_lines(&profile).join("\n");
+        assert!(text.contains("50%"), "{text}");
+        assert!(!text.contains("aa:bb:cc:dd:ee"), "{text}");
+    }
+
+    #[test]
+    fn missing_link_omits_the_link_block() {
+        let profile = Profile {
+            name: "Example Keyboard".into(),
+            address: String::new(),
+            link: None,
+            identity: vec![],
+            traffic: vec![],
+            elapsed: Duration::ZERO,
+        };
+        let text = human_lines(&profile).join("\n");
+        assert!(text.contains("Example Keyboard"), "{text}");
+        assert!(!text.contains("rssi"), "{text}");
+        assert!(!text.contains(FIXTURE_ADDR), "{text}");
+        assert!(text.contains("(none)"), "{text}");
+        assert!(text.contains("(quiet)"), "{text}");
+        assert!(profile_json(&profile)["link"].is_null());
+    }
+
+    fn notify(handle: u16, hex: &str) -> GattNotification {
+        GattNotification {
+            characteristic: "00002a4d-0000-1000-8000-00805f9b34fb".into(),
+            handle,
+            is_notify: true,
+            hex: hex.into(),
+        }
     }
 }
