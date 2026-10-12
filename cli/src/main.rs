@@ -19,6 +19,7 @@ mod signals;
 mod target;
 mod tx;
 mod ui;
+mod vendors;
 mod wifi_analysis;
 
 use std::io::Write;
@@ -3569,10 +3570,8 @@ fn load_company(company_db: Option<&str>) -> Option<company::Db> {
 }
 
 pub(crate) fn enrich_wifi(oui_db: Option<&str>, nets: &mut [infishark::model::Network]) {
-    let oui = load_oui(oui_db);
-    for n in nets {
-        n.enrich(oui.as_ref());
-    }
+    vendors::set_oui(oui_db);
+    vendors::fill_wifi(nets);
 }
 
 fn enrich_ble(db: &DbOpts, devices: &mut [infishark::model::BleDevice]) {
