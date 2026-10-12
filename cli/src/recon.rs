@@ -471,6 +471,14 @@ fn stats_json(
 }
 
 /// Resolve a recon/show target from the last scan cache.
+pub fn wifi_scan_row(token: &str) -> Result<Network> {
+    let nets = crate::LAST_WIFI.lock().unwrap().clone();
+    if nets.is_empty() {
+        bail!("no wifi scan yet; run `wifi scan` first");
+    }
+    resolve_from_cache(&nets, Some(token.trim()), None, None)
+}
+
 pub fn resolve_from_cache(
     nets: &[Network],
     sel: Option<&str>,
@@ -514,8 +522,6 @@ pub fn resolve_from_cache(
         }
         return resolve_from_cache(nets, None, Some(tok), None);
     }
-    // Caller should interactive-pick when nothing is specified; keep a clear error
-    // if someone hits this path without a selection.
     bail!("specify a scan #, --ssid, --bssid, or pick interactively");
 }
 
