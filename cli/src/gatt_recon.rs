@@ -757,6 +757,21 @@ mod tests {
         }
     }
 
+    fn sample_link() -> Link {
+        Link {
+            addr: FIXTURE_ADDR.into(),
+            addr_type: 1,
+            rssi: -62,
+            interval: 9,
+            latency: 0,
+            timeout: 72,
+            mtu: 128,
+            encrypted: true,
+            bonded: true,
+            key_size: 16,
+        }
+    }
+
     #[test]
     fn identity_values_are_words_not_a_dump() {
         assert_eq!(
@@ -842,6 +857,116 @@ mod tests {
         assert_eq!(interval_text(link.interval), "11.25 ms");
         assert_eq!(timeout_text(link.timeout), "720 ms");
         assert_eq!(link_flags(&link), "encrypted, bonded, rssi -62 dBm, key 16");
+    }
+
+    #[test]
+    fn profile_lines_use_the_fixture_and_cap_the_hex() {
+        let profile = Profile {
+            name: "Example Keyboard".into(),
+            address: FIXTURE_ADDR.into(),
+            link: Some(sample_link()),
+            identity: vec![
+                Ident {
+                    label: "name",
+                    uuid16: 0x2a00,
+                    handle: 3,
+                    value: "Example Keyboard".into(),
+                    error: None,
+                },
+                Ident {
+                    label: "appearance",
+                    uuid16: 0x2a01,
+                    handle: 5,
+                    value: "keyboard".into(),
+                    error: None,
+                },
+                Ident {
+                    label: "manufacturer",
+                    uuid16: 0x2a29,
+                    handle: 22,
+                    value: "Example".into(),
+                    error: None,
+                },
+                Ident {
+                    label: "serial",
+                    uuid16: 0x2a25,
+                    handle: 26,
+                    value: String::new(),
+                    error: Some("peer requires pairing".into()),
+                },
+                Ident {
+                    label: "battery",
+                    uuid16: 0x2a19,
+                    handle: 50,
+                    value: "54%".into(),
+                    error: None,
+                },
+                Ident {
+                    label: "report map",
+                    uuid16: 0x2a4b,
+                    handle: 40,
+                    value: "4 bytes".into(),
+                    error: None,
+                },
+            ],
+            traffic: vec![
+                Traffic {
+                    row: Some(2),
+                    handle: 8,
+                    name: "Service Changed".into(),
+                    kind: "indicate",
+                    count: 0,
+                    last_hex: String::new(),
+                },
+                Traffic {
+                    row: Some(12),
+                    handle: 24,
+                    name: "Report".into(),
+                    kind: "notify",
+                    count: 86,
+                    last_hex: "a101000000".into(),
+                },
+                Traffic {
+                    row: Some(13),
+                    handle: 50,
+                    name: "Battery Level".into(),
+                    kind: "notify",
+                    count: 2,
+                    last_hex: "00112233445566778899".into(),
+                },
+            ],
+            elapsed: Duration::from_millis(14200),
+        };
+        let text = human_lines(&profile).join("\n");
+        assert!(text.contains("Example Keyboard"), "{text}");
+        assert_eq!(text.matches(FIXTURE_ADDR).count(), 1, "{text}");
+        assert!(
+            text.contains("encrypted, bonded, rssi -62 dBm, key 16"),
+            "{text}"
+        );
+        assert!(text.contains("11.25 ms"), "{text}");
+        assert!(text.contains("720 ms"), "{text}");
+        assert!(text.contains("mtu 128"), "{text}");
+        assert!(text.contains("keyboard"), "{text}");
+        assert!(text.contains("54%"), "{text}");
+        assert!(text.contains("skipped (peer requires pairing)"), "{text}");
+        assert!(text.contains("4 bytes"), "{text}");
+        assert!(text.contains("14.2s"), "{text}");
+        assert!(text.contains("a1 01 00 00 00"), "{text}");
+        assert!(text.contains("..."), "{text}");
+        assert!(!text.contains("88 99"), "{text}");
+        assert!(!text.contains("0501"), "{text}");
+        let service = text.find("Service Changed").unwrap();
+        let report = text.find("Report").unwrap();
+        let battery = text.find("Battery Level").unwrap();
+        assert!(service < report && report < battery, "{text}");
+
+        let doc = profile_json(&profile);
+        assert_eq!(doc["address"], FIXTURE_ADDR);
+        assert_eq!(doc["link"]["interval_ms"], 11.25);
+        assert_eq!(doc["traffic"][1]["handle"], 24);
+        assert_eq!(doc["traffic"][1]["count"], 86);
+        assert_eq!(doc["identity"][3]["error"], "peer requires pairing");
     }
 
     #[test]
