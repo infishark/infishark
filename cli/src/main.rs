@@ -4,6 +4,7 @@ mod crack;
 mod deauth;
 mod flash;
 mod fwota;
+mod gatt_assigned;
 mod handshake;
 mod hid;
 mod hidraw;
