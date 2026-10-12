@@ -385,7 +385,8 @@ pub fn network_detail(n: &mut Network) {
 }
 
 /// Borderless BLE device table, strongest first, name shaded by signal.
-pub fn ble_table(devs: &[BleDevice]) {
+pub fn ble_table(devs: &mut [BleDevice]) {
+    crate::vendors::fill_ble(devs);
     if devs.is_empty() {
         println!("no devices found");
         return;
@@ -443,7 +444,8 @@ pub fn ble_table(devs: &[BleDevice]) {
 }
 
 /// Full detail for one BLE device: fixed fields then every extra scan field.
-pub fn ble_detail(d: &BleDevice) {
+pub fn ble_detail(d: &mut BleDevice) {
+    crate::vendors::fill_ble(std::slice::from_mut(d));
     let mut rows: Vec<(String, String)> = vec![
         (
             "name".into(),
@@ -1318,7 +1320,7 @@ pub fn pick_from_list<'a, T>(
 }
 
 /// Show the BLE device table and return the operator's single selection.
-pub fn pick_ble_device(devs: &[BleDevice]) -> Result<BleDevice> {
+pub fn pick_ble_device(devs: &mut [BleDevice]) -> Result<BleDevice> {
     require_interactive("pass a BLE address; need a terminal to pick")?;
     if devs.is_empty() {
         bail!("scan found no devices; pass an address");
