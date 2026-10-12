@@ -6,6 +6,7 @@ mod flash;
 mod fwota;
 mod gatt_assigned;
 mod gatt_names;
+mod gatt_recon;
 mod handshake;
 mod hid;
 mod hidraw;
@@ -1119,6 +1120,8 @@ enum GattCmd {
     },
     /// Discover characteristics and print them as a numbered table.
     Enum,
+    /// Inspect the current GATT connection parameters.
+    Recon,
     /// Read one characteristic, or every readable row with `all`.
     Read {
         /// UUID, a row # from the last `ble gatt enum`, or `all`.
@@ -3852,6 +3855,7 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
                 Ok(())
             }
         }
+        GattCmd::Recon => gatt_recon::run(cli, dev),
         GattCmd::Read { uuid } => {
             let sel = gatt_select(std::slice::from_ref(uuid), ui::GattOp::Read)?;
             apply_gatt_read(cli, dev, &sel)
