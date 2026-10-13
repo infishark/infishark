@@ -408,6 +408,120 @@ fn unprotect(_: Vec<u8>) -> Result<Vec<u8>> {
     bail!("secure account storage is unsupported on this platform")
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum StartupStatus {
+    NotSignedIn,
+    SignedIn(String),
+    SignInRequired,
+    Unverified(String),
+    Unavailable,
+}
+impl StartupStatus {
+    fn message(&self) -> String {
+        match self {
+            Self::NotSignedIn => "CTF: not signed in".into(),
+            Self::SignedIn(username) => format!("CTF: signed in as {username}"),
+            Self::SignInRequired => "CTF: sign-in required".into(),
+            Self::Unverified(username) => {
+                format!("CTF: saved account {username}; couldn't verify session")
+            }
+            Self::Unavailable => "CTF: couldn't read account status".into(),
+        }
+    }
+}
+
+pub fn startup_status() -> String {
+    match Store::locate() {
+        Ok(store) => startup_status_for(&store, endpoint(None), STARTUP_DEADLINE),
+        Err(_) => StartupStatus::Unavailable,
+    }
+    .message()
+}
+
+fn startup_status_for(
+    store: &Store,
+    endpoint: Result<String>,
+    deadline: Duration,
+) -> StartupStatus {
+    let profile = match store.load() {
+        Ok(Some(profile)) => profile,
+        Ok(None) => return StartupStatus::NotSignedIn,
+        Err(_) => return StartupStatus::Unavailable,
+    };
+    let unverified = StartupStatus::Unverified(profile.account.username.clone());
+    if endpoint
+        .as_ref()
+        .map_or(true, |base| base != &profile.endpoint)
+    {
+        return unverified; // Never send the credential to an overridden API.
+    }
+    if profile.expires_at <= now() {
+        return StartupStatus::SignInRequired;
+    }
+    // Bound the REPL wait separately from DNS; the read-only probe never edits
+    // storage.
+    with_startup_deadline(deadline, unverified, move || {
+        probe_session(profile, deadline)
+    })
+}
+
+fn with_startup_deadline(
+    deadline: Duration,
+    fallback: StartupStatus,
+    probe: impl FnOnce() -> StartupStatus + Send + 'static,
+) -> StartupStatus {
+    let started = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if std::thread::Builder::new()
+        .name("ctf-account-status".into())
+        .spawn(move || {
+            let _ = tx.send(probe());
+        })
+        .is_err()
+    {
+        return fallback;
+    }
+    rx.recv_timeout(deadline.saturating_sub(started.elapsed()))
+        .unwrap_or(fallback)
+}
+
+fn probe_session(profile: Credential, deadline: Duration) -> StartupStatus {
+    let fallback = StartupStatus::Unverified(profile.account.username.clone());
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(deadline)
+        .timeout(deadline)
+        .build();
+    let response = match agent
+        .get(&format!("{}/v1/account", profile.endpoint))
+        .set("User-Agent", UA)
+        .set("Authorization", &format!("Bearer {}", profile.token))
+        .call()
+    {
+        Ok(response) if response.status() == 200 => response,
+        Err(ureq::Error::Status(401, _)) => return StartupStatus::SignInRequired,
+        _ => return fallback,
+    };
+    let mut bytes = Vec::new();
+    if response
+        .into_reader()
+        .take(MAX_RESPONSE + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_RESPONSE
+    {
+        return fallback;
+    }
+    match serde_json::from_slice::<ctf::JsonObject<Account>>(&bytes) {
+        Ok(ctf::JsonObject(account))
+            if validate_account(&account).is_ok() && account.id == profile.account.id =>
+        {
+            StartupStatus::SignedIn(account.username)
+        }
+        _ => fallback,
+    }
+}
+
 fn bound<'a>(credential: &'a Credential, endpoint: &str) -> Result<&'a Credential> {
     ensure!(
         credential.endpoint == endpoint,
@@ -804,6 +918,237 @@ mod tests {
         assert!(password_valid(&"e\u{301}".repeat(6)));
         assert!(password_valid(" soft coral breeze "));
         assert!(!password_valid("valid-password\0"));
+    }
+
+    fn status_server(
+        status: u16,
+        body: Vec<u8>,
+        headers: &str,
+        body_delay: Duration,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let headers = headers.to_string();
+        let worker = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let start = std::time::Instant::now();
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            start.elapsed() < Duration::from_secs(3),
+                            "status probe never connected"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => panic!("accept status probe: {e}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                assert!(request.len() < 8192);
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let head = format!(
+                "HTTP/1.1 {status} test\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(head.as_bytes());
+            std::thread::sleep(body_delay);
+            let _ = socket.write_all(&body);
+            String::from_utf8(request).unwrap()
+        });
+        (endpoint, worker)
+    }
+
+    #[test]
+    fn startup_status_skips_network_without_a_saved_matching_unexpired_session() {
+        let t = Temp::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let check = || startup_status_for(&t.0, Ok(endpoint.clone()), Duration::from_millis(100));
+        assert_eq!(check(), StartupStatus::NotSignedIn);
+        let mut p = profile();
+        t.0.save(&p).unwrap();
+        let before = fs::read(t.0.path()).unwrap();
+        assert_eq!(check(), StartupStatus::Unverified("alice".into()));
+        assert_eq!(fs::read(t.0.path()).unwrap(), before);
+        p.endpoint = endpoint.clone();
+        p.expires_at = now() - 1;
+        t.0.save(&p).unwrap();
+        let before = fs::read(t.0.path()).unwrap();
+        assert_eq!(check(), StartupStatus::SignInRequired);
+        assert_eq!(fs::read(t.0.path()).unwrap(), before);
+        p.expires_at = now() + 3600;
+        t.0.save(&p).unwrap();
+        assert_eq!(
+            startup_status_for(
+                &t.0,
+                Err(anyhow::anyhow!("bad URL")),
+                Duration::from_millis(100)
+            ),
+            StartupStatus::Unverified("alice".into())
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        fs::write(t.0.path(), protect(b"[]".to_vec()).unwrap()).unwrap();
+        let before = fs::read(t.0.path()).unwrap();
+        assert_eq!(check(), StartupStatus::Unavailable);
+        assert_eq!(fs::read(t.0.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn startup_status_only_trusts_a_valid_confirmed_account_and_never_changes_storage() {
+        let t = Temp::new();
+        let mut confirmed = serde_json::to_value(profile().account).unwrap();
+        confirmed["username"] = "renamed".into();
+        let mut wrong_id = confirmed.clone();
+        wrong_id["id"] = format!("acct_{}", "c".repeat(64)).into();
+        let mut unsafe_name = confirmed.clone();
+        unsafe_name["username"] = "unsafe\u{1b}[31m".into();
+        let fallback = StartupStatus::Unverified("alice".into());
+        for (status, body, expected) in [
+            (
+                200,
+                serde_json::to_vec(&confirmed).unwrap(),
+                StartupStatus::SignedIn("renamed".into()),
+            ),
+            (
+                401,
+                b"secret-provider-error".to_vec(),
+                StartupStatus::SignInRequired,
+            ),
+            (403, b"secret-provider-error".to_vec(), fallback.clone()),
+            (404, Vec::new(), fallback.clone()),
+            (429, Vec::new(), fallback.clone()),
+            (500, Vec::new(), fallback.clone()),
+            (200, b"[]".to_vec(), fallback.clone()),
+            (
+                200,
+                b"malformed secret-provider-error".to_vec(),
+                fallback.clone(),
+            ),
+            (
+                200,
+                serde_json::to_vec(&wrong_id).unwrap(),
+                fallback.clone(),
+            ),
+            (
+                200,
+                serde_json::to_vec(&unsafe_name).unwrap(),
+                fallback.clone(),
+            ),
+            (200, vec![b'x'; MAX_RESPONSE as usize + 1], fallback.clone()),
+        ] {
+            let (endpoint, worker) = status_server(status, body, "", Duration::ZERO);
+            let mut p = profile();
+            p.endpoint = endpoint.clone();
+            t.0.save(&p).unwrap();
+            let before = fs::read(t.0.path()).unwrap();
+            let result = startup_status_for(&t.0, Ok(endpoint), Duration::from_secs(1));
+            assert_eq!(result, expected);
+            assert_eq!(fs::read(t.0.path()).unwrap(), before);
+            let message = result.message();
+            assert!(!message.contains(&p.token));
+            assert!(!message.contains("secret-provider-error"));
+            assert!(!message.contains("offline"));
+            let request = worker.join().unwrap();
+            assert!(request.starts_with("GET /v1/account HTTP/1.1\r\n"));
+            assert_eq!(
+                request
+                    .to_ascii_lowercase()
+                    .matches("authorization:")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn startup_status_never_follows_redirects_or_forwards_a_token() {
+        let t = Temp::new();
+        let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        trap.set_nonblocking(true).unwrap();
+        let location = format!("Location: http://{}/trap\r\n", trap.local_addr().unwrap());
+        let (endpoint, worker) = status_server(302, Vec::new(), &location, Duration::ZERO);
+        let mut p = profile();
+        p.endpoint = endpoint.clone();
+        t.0.save(&p).unwrap();
+        assert_eq!(
+            startup_status_for(&t.0, Ok(endpoint), Duration::from_secs(1)),
+            StartupStatus::Unverified("alice".into())
+        );
+        worker.join().unwrap();
+        assert_eq!(
+            trap.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn startup_status_connection_failure_and_slow_body_are_not_offline_or_logout() {
+        let t = Temp::new();
+        // Port zero cannot be a listening TCP destination; do not release an
+        // ephemeral port that another parallel test could immediately reuse.
+        let endpoint = "http://127.0.0.1:0".to_string();
+        let mut p = profile();
+        p.endpoint = endpoint.clone();
+        t.0.save(&p).unwrap();
+        let before = fs::read(t.0.path()).unwrap();
+        assert_eq!(
+            startup_status_for(&t.0, Ok(endpoint), Duration::from_millis(100)),
+            StartupStatus::Unverified("alice".into())
+        );
+        assert_eq!(fs::read(t.0.path()).unwrap(), before);
+        let (endpoint, worker) = status_server(
+            200,
+            serde_json::to_vec(&p.account).unwrap(),
+            "",
+            Duration::from_millis(350),
+        );
+        p.endpoint = endpoint.clone();
+        t.0.save(&p).unwrap();
+        let before = fs::read(t.0.path()).unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            startup_status_for(&t.0, Ok(endpoint), Duration::from_millis(30)),
+            StartupStatus::Unverified("alice".into())
+        );
+        assert!(start.elapsed() < Duration::from_millis(300));
+        worker.join().unwrap();
+        assert_eq!(fs::read(t.0.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn startup_wait_is_bounded_even_if_dns_or_a_worker_stalls() {
+        let (release, waiting) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let start = std::time::Instant::now();
+        let result = with_startup_deadline(
+            Duration::from_millis(20),
+            StartupStatus::Unverified("alice".into()),
+            move || {
+                waiting.recv().unwrap();
+                done.send(()).unwrap();
+                StartupStatus::SignedIn("alice".into())
+            },
+        );
+        assert_eq!(result, StartupStatus::Unverified("alice".into()));
+        assert!(start.elapsed() < Duration::from_millis(300));
+        release.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(1)).unwrap();
     }
 
     #[test]
