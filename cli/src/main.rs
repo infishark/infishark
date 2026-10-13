@@ -1,6 +1,8 @@
 mod adapter;
 mod bridge;
 mod crack;
+mod ctf;
+mod ctf_http;
 mod deauth;
 mod flash;
 mod fwota;
