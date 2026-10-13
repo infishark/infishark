@@ -793,6 +793,120 @@ mod diagnostic_tests {
         assert!(!line.contains("never-log-this"));
         assert!(diagnostic_line(&serde_json::json!({})).contains("dhcp_rx=?"));
     }
+
+    #[test]
+    fn site_follows_lookup_then_later_packets_to_that_address() {
+        let mut sites = super::SiteBook::default();
+        let first = sites.observe(&serde_json::json!({
+            "type": "site",
+            "name": "example.com",
+            "ip": "203.0.113.10"
+        }));
+        assert_eq!(first, Some("example.com"));
+        assert!(
+            sites
+                .observe(&serde_json::json!({
+                    "type": "site",
+                    "name": "example.com",
+                    "ip": "203.0.113.10"
+                }))
+                .is_none()
+        );
+        sites.observe(&serde_json::json!({"type": "site", "name": "example.net"}));
+        let mut pkt = vec![0x45u8, 0, 0, 40];
+        pkt.resize(20, 0);
+        pkt[12..16].copy_from_slice(&[192, 168, 4, 3]);
+        pkt[16..20].copy_from_slice(&[203, 0, 113, 10]);
+        let hex: String = pkt.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            sites.observe(&serde_json::json!({"type": "flow", "hex": hex})),
+            Some("example.com")
+        );
+    }
+}
+
+#[derive(Default)]
+struct SiteBook {
+    by_ip: HashMap<Ipv4Addr, String>,
+    current: String,
+}
+
+fn ap_client(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 192 && o[1] == 168 && o[2] == 4
+}
+
+fn remote_ip(hex: &str) -> Option<Ipv4Addr> {
+    if hex.len() < 40 || !hex.is_ascii() {
+        return None;
+    }
+    let mut b = [0u8; 20];
+    for (i, slot) in b.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    if b[0] >> 4 != 4 {
+        return None;
+    }
+    let src = Ipv4Addr::new(b[12], b[13], b[14], b[15]);
+    let dst = Ipv4Addr::new(b[16], b[17], b[18], b[19]);
+    if ap_client(src) && !ap_client(dst) {
+        Some(dst)
+    } else if ap_client(dst) && !ap_client(src) {
+        Some(src)
+    } else {
+        None
+    }
+}
+
+impl SiteBook {
+    fn observe(&mut self, v: &serde_json::Value) -> Option<&str> {
+        let mut next = None;
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("site" | "dns") => {
+                if let Some(name) = v
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(ip) = v
+                        .get("ip")
+                        .and_then(|s| s.as_str())
+                        .and_then(|s| s.parse().ok())
+                    {
+                        if !ap_client(ip) {
+                            if self.by_ip.len() >= 64 {
+                                self.by_ip.clear();
+                            }
+                            self.by_ip.insert(ip, name.to_string());
+                        }
+                    }
+                    next = Some(name.to_string());
+                }
+            }
+            Some("flow") => {
+                let from_field = v
+                    .get("ip")
+                    .and_then(|s| s.as_str())
+                    .and_then(|s| s.parse().ok())
+                    .filter(|ip: &Ipv4Addr| !ap_client(*ip));
+                let ip = from_field
+                    .or_else(|| v.get("hex").and_then(|s| s.as_str()).and_then(remote_ip));
+                if let Some(ip) = ip {
+                    if let Some(name) = self.by_ip.get(&ip) {
+                        next = Some(name.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(name) = next {
+            if name != self.current {
+                self.current = name;
+                return Some(self.current.as_str());
+            }
+        }
+        None
+    }
 }
 
 fn live(
@@ -807,6 +921,7 @@ fn live(
     let mut last_draw = last_poll;
     let mut last_diag = String::new();
     let mut last_diag_at = Instant::now() - Duration::from_secs(5);
+    let mut sites = SiteBook::default();
     loop {
         if !crate::signals::RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
@@ -859,7 +974,12 @@ fn live(
                 if !line.is_empty() {
                     view.last = line;
                 }
-
+                if let Some(name) = sites.observe(&v) {
+                    view.site = name.to_string();
+                    if verbose {
+                        crate::log::info(format!("site {}", ui::tty_text(name)));
+                    }
+                }
                 if verbose
                     && matches!(
                         v.get("type").and_then(|t| t.as_str()),
