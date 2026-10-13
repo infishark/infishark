@@ -723,6 +723,25 @@ enum WifiCmd {
         /// Captive HTTP wait, ms.
         #[arg(long, default_value_t = 15000)]
         host_timeout_ms: u32,
+        /// Drop this client MAC. Repeat up to 10 times.
+        #[arg(long)]
+        block: Vec<String>,
+        /// Rewrite name=a.b.c.d. Repeat up to 8 times. Forward DNS only.
+        #[arg(long)]
+        rewrite: Vec<String>,
+        /// Watch ip:port or ip:port/in|out|both. Repeat up to 4 times.
+        #[arg(long)]
+        watch: Vec<String>,
+        /// Bytes of each watched packet to keep (1-180).
+        #[arg(long, default_value_t = 64)]
+        watch_bytes: u8,
+        /// Write events as JSON lines.
+        #[arg(long)]
+        capture: Option<String>,
+        /// Override the pcap path. The default is `<datetime>.pcap` in the
+        /// current directory. Not a monitor capture.
+        #[arg(long)]
+        pcap: Option<String>,
     },
 }
 
@@ -2295,6 +2314,12 @@ fn cmd_wifi(cli: &Cli, oui_db: Option<&str>, action: &WifiCmd) -> Result<()> {
             intercept_timeout_ms,
             http,
             host_timeout_ms,
+            block,
+            rewrite,
+            watch,
+            watch_bytes,
+            capture,
+            pcap,
         } => {
             use infishark::wifi_mitm::{WifiDnsMode, WifiHttpMode};
             let session = wifi_mitm::resolve(
@@ -2342,13 +2367,22 @@ fn cmd_wifi(cli: &Cli, oui_db: Option<&str>, action: &WifiCmd) -> Result<()> {
                     intercept_ms: *intercept_timeout_ms,
                     http,
                     host_timeout_ms: *host_timeout_ms,
-                    block: Vec::new(),
-                    rewrite: Vec::new(),
-                    watch: Vec::new(),
-                    watch_bytes: 64,
-                    capture: None,
+                    block: block
+                        .iter()
+                        .map(|m| wifi_mitm::parse_block(m))
+                        .collect::<Result<Vec<_>>>()?,
+                    rewrite: rewrite
+                        .iter()
+                        .map(|r| wifi_mitm::parse_rewrite(r))
+                        .collect::<Result<Vec<_>>>()?,
+                    watch: watch
+                        .iter()
+                        .map(|w| wifi_mitm::parse_watch(w))
+                        .collect::<Result<Vec<_>>>()?,
+                    watch_bytes: *watch_bytes,
+                    capture: capture.clone(),
                     verbose: false,
-                    pcap_path: None,
+                    pcap_path: pcap.clone(),
                 },
             )
         }
