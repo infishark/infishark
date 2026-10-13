@@ -16,6 +16,37 @@ use crate::{ctf, ctf_http, ui};
 const MAX_STORE: u64 = 16 * 1024;
 const STARTUP_DEADLINE: Duration = Duration::from_millis(1500);
 
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Email a verification code; no password is set until verification.
+    Register { email: String, username: String },
+    /// Enter the emailed code visibly, then choose a password (passwords
+    /// hidden).
+    Verify,
+    /// Request a replacement verification code.
+    Resend { email: String },
+    /// Log in and securely save a 30-day per-user token.
+    Login { email: String },
+    /// Revoke this token (or all tokens), then remove the local credential.
+    Logout {
+        #[arg(long, conflicts_with = "local")]
+        all: bool,
+        /// Forget only the local credential; does not revoke it on the server.
+        #[arg(long)]
+        local: bool,
+    },
+    /// Show the server-confirmed account, never the stored token.
+    Status,
+    /// List active token IDs; bearer secrets cannot be retrieved.
+    Tokens,
+    /// Revoke one of your tokens by ID.
+    Revoke { id: String },
+    /// Email a password-reset code.
+    ForgotPassword { email: String },
+    /// Set a new password using an emailed code; revokes every existing token.
+    ResetPassword,
+}
+
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Account {
@@ -44,6 +75,53 @@ struct Credential {
     expires_at: i64,
     #[serde(deserialize_with = "ctf::deserialize_object")]
     account: Account,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Accepted {
+    ok: bool,
+    message: String,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OkBody {
+    ok: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reset {
+    ok: bool,
+    account_id: String,
+    login_required: bool,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Token {
+    id: String,
+    name: String,
+    created_at: i64,
+    expires_at: i64,
+    current: bool,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Progress {
+    slug: String,
+    title: String,
+    difficulty: String,
+    status: String,
+    created_at: Option<i64>,
+    solved_at: Option<i64>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Stats {
+    #[serde(deserialize_with = "ctf::deserialize_object")]
+    account: Account,
+    total: usize,
+    issued: usize,
+    solved: usize,
+    challenges: Vec<ctf::JsonObject<Progress>>,
 }
 
 fn now() -> i64 {
@@ -353,6 +431,331 @@ pub(crate) fn credential(endpoint: &str, explicit: Option<String>) -> Result<Str
     );
     Ok(profile.token.clone())
 }
+fn rpc<T: serde::de::DeserializeOwned>(
+    endpoint: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<serde_json::Value>,
+    expected: u16,
+) -> Result<T> {
+    let agent = ctf_http::agent();
+    let url = format!("{endpoint}{path}");
+    let mut request = agent
+        .request(if body.is_some() { "POST" } else { "GET" }, &url)
+        .set("User-Agent", UA);
+    if let Some(token) = token {
+        request = request.set("Authorization", &format!("Bearer {token}"));
+    }
+    let response = ctf_http::request(request, body.as_ref())?;
+    if response.status() >= 400 {
+        bail!("{}", status_error(response.status()));
+    }
+    ensure!(
+        response.status() == expected,
+        "unexpected CTF account HTTP {}",
+        response.status()
+    );
+    let bytes = ctf_http::read_body(response, MAX_RESPONSE)?;
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid CTF account response"))
+}
+fn status_error(status: u16) -> String {
+    let reason = match status {
+        400 => "invalid input, common/blocked password or expired email code",
+        401 => "invalid/expired credentials; log in again",
+        409 => "account name conflict or active token limit; choose another name or revoke a token",
+        429 => "rate limited; try again later",
+        503 => "email delivery is unavailable",
+        _ => "request rejected",
+    };
+    format!("CTF account HTTP {status}: {reason}")
+}
+fn object<T: serde::de::DeserializeOwned>(
+    endpoint: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<serde_json::Value>,
+    expected: u16,
+) -> Result<T> {
+    let ctf::JsonObject(value) = rpc(endpoint, path, token, body, expected)?;
+    Ok(value)
+}
+fn password_valid(password: &str) -> bool {
+    password.len() <= 512
+        && (12..=128).contains(&password.chars().count())
+        && !password.contains('\0')
+}
+fn new_password() -> Result<String> {
+    let password = ui::prompt_secret("New password (12-128 characters): ")?;
+    ensure!(
+        password_valid(&password),
+        "password must be 12-128 characters, without NUL"
+    );
+    ensure!(
+        password == ui::prompt_secret("Confirm password: ")?,
+        "passwords do not match"
+    );
+    Ok(password)
+}
+fn output<T: Serialize>(value: &T, json: bool, message: &str) -> Result<()> {
+    crate::print_action(serde_json::to_value(value)?, message, json)
+}
+fn sign_in(store: &Store, endpoint: &str, email: &str, password: String) -> Result<Account> {
+    let login: Login = object(
+        endpoint,
+        "/v1/account/login",
+        None,
+        Some(serde_json::json!({"email":email,"password":password})),
+        200,
+    )?;
+    validate_account(&login.account)?;
+    ensure!(
+        login.token_type == "Bearer" && shaped(&login.token, "ctf_") && login.expires_at > now(),
+        "invalid account login response"
+    );
+    let profile = Credential {
+        version: 1,
+        endpoint: endpoint.into(),
+        token: login.token,
+        expires_at: login.expires_at,
+        account: login.account,
+    };
+    if let Err(error) = store.save(&profile) {
+        // Avoid stranding a newly minted token when protected local storage fails.
+        let _: Result<OkBody> = object(
+            endpoint,
+            "/v1/account/logout",
+            Some(&profile.token),
+            Some(serde_json::json!({})),
+            200,
+        );
+        return Err(error);
+    }
+    Ok(profile.account)
+}
+
+pub fn run(command: &Command, explicit_url: Option<&str>, json: bool) -> Result<()> {
+    let endpoint = endpoint(explicit_url)?;
+    match command {
+        Command::Register { email, username } => {
+            let accepted: Accepted = object(
+                &endpoint,
+                "/v1/account/register",
+                None,
+                Some(serde_json::json!({"email":email,"username":username})),
+                202,
+            )?;
+            ensure!(accepted.ok, "registration was not accepted");
+            output(
+                &serde_json::json!({"ok":true}),
+                json,
+                "If eligible, a code was emailed. Run infishark ctf account verify.",
+            )
+        }
+        Command::Resend { email } | Command::ForgotPassword { email } => {
+            let path = if matches!(command, Command::Resend { .. }) {
+                "/v1/account/resend"
+            } else {
+                "/v1/account/password/forgot"
+            };
+            let accepted: Accepted = object(
+                &endpoint,
+                path,
+                None,
+                Some(serde_json::json!({"email":email})),
+                202,
+            )?;
+            ensure!(accepted.ok, "email request was not accepted");
+            output(
+                &serde_json::json!({"ok":true}),
+                json,
+                "If eligible, a replacement code was emailed.",
+            )
+        }
+        Command::Verify => {
+            let token = ui::prompt_code("Verification code: ", ui::CodeEcho::Visible)?;
+            ensure!(shaped(&token, "ctfv_"), "invalid verification code");
+            let password = new_password()?;
+            let account: Account = object(
+                &endpoint,
+                "/v1/account/verify",
+                None,
+                Some(serde_json::json!({"token":token,"password":password})),
+                201,
+            )?;
+            validate_account(&account)?;
+            output(
+                &account,
+                json,
+                "Account verified. Run infishark ctf account login <email>.",
+            )
+        }
+        Command::Login { email } => {
+            let store = Store::locate()?;
+            let account = sign_in(&store, &endpoint, email, ui::prompt_secret("Password: ")?)?;
+            output(
+                &account,
+                json,
+                &format!(
+                    "Logged in as {}. Token saved securely for {endpoint}.",
+                    account.username
+                ),
+            )
+        }
+        Command::ResetPassword => {
+            let token = ui::prompt_code("Password-reset code: ", ui::CodeEcho::Masked)?;
+            ensure!(shaped(&token, "ctfr_"), "invalid password-reset code");
+            let password = new_password()?;
+            let result: Reset = object(
+                &endpoint,
+                "/v1/account/password/reset",
+                None,
+                Some(serde_json::json!({"token":token,"password":password})),
+                200,
+            )?;
+            ensure!(
+                result.ok && result.login_required && shaped(&result.account_id, "acct_"),
+                "invalid password-reset response"
+            );
+            let store = Store::locate()?;
+            if let Some(profile) = store.load()? {
+                if profile.endpoint == endpoint && profile.account.id == result.account_id {
+                    store.clear()?;
+                }
+            }
+            output(
+                &serde_json::json!({"ok":true,"login_required":true}),
+                json,
+                "Password changed; all old tokens revoked. Log in again.",
+            )
+        }
+        Command::Logout { all, local } => {
+            let store = Store::locate()?;
+            if *local {
+                store.clear()?;
+                return output(
+                    &serde_json::json!({"ok":true,"local_only":true}),
+                    json,
+                    "Local credential removed. Server token was NOT revoked.",
+                );
+            }
+            let profile = store
+                .load()?
+                .context("no saved CTF account; use logout --local to clear a local credential")?;
+            bound(&profile, &endpoint)?;
+            let path = if *all {
+                "/v1/account/logout-all"
+            } else {
+                "/v1/account/logout"
+            };
+            let result: OkBody = object(
+                &endpoint,
+                path,
+                Some(&profile.token),
+                Some(serde_json::json!({})),
+                200,
+            )?;
+            ensure!(
+                result.ok,
+                "token revocation was not confirmed; local credential retained"
+            );
+            store.clear()?;
+            output(&result, json, "Token revoked and local credential removed.")
+        }
+        Command::Status => {
+            let token = credential(&endpoint, None)?;
+            let account: Account = object(&endpoint, "/v1/account", Some(&token), None, 200)?;
+            validate_account(&account)?;
+            output(
+                &account,
+                json,
+                &format!("{} <{}> on {endpoint}", account.username, account.email),
+            )
+        }
+        Command::Tokens => {
+            let token = credential(&endpoint, None)?;
+            let tokens: Vec<ctf::JsonObject<Token>> =
+                rpc(&endpoint, "/v1/account/tokens", Some(&token), None, 200)?;
+            ensure!(
+                tokens.len() <= 20
+                    && tokens
+                        .iter()
+                        .all(|t| shaped(&t.0.id, "tok_") && t.0.expires_at > now()),
+                "invalid token-list response"
+            );
+            if json {
+                println!("{}", serde_json::to_string(&tokens)?);
+            } else {
+                let rows = tokens
+                    .into_iter()
+                    .map(|ctf::JsonObject(t)| {
+                        vec![
+                            t.id,
+                            t.name,
+                            t.expires_at.to_string(),
+                            if t.current {
+                                "yes".into()
+                            } else {
+                                String::new()
+                            },
+                        ]
+                    })
+                    .collect::<Vec<_>>();
+                ui::text_table(&["TOKEN ID", "NAME", "EXPIRES (UNIX)", "CURRENT"], &rows);
+            }
+            Ok(())
+        }
+        Command::Revoke { id } => {
+            ensure!(shaped(id, "tok_"), "invalid token ID");
+            let token = credential(&endpoint, None)?;
+            let result: OkBody = object(
+                &endpoint,
+                &format!("/v1/account/tokens/{id}/revoke"),
+                Some(&token),
+                Some(serde_json::json!({})),
+                200,
+            )?;
+            ensure!(result.ok, "token revocation was not confirmed");
+            output(
+                &result,
+                json,
+                "Token revoked. If this was your current token, log in again.",
+            )
+        }
+    }
+}
+
+pub fn stats(json: bool, opts: ctf::ApiOpts) -> Result<()> {
+    let endpoint = endpoint(opts.url.as_deref())?;
+    let explicit = ctf::pick(opts.token, &["INFISHARK_CTF_TOKEN", "CTF_TOKEN"]);
+    let token = credential(&endpoint, explicit)?;
+    let stats: Stats = object(&endpoint, "/v1/stats", Some(&token), None, 200)?;
+    validate_account(&stats.account)?;
+    ensure!(
+        stats.total == stats.challenges.len()
+            && stats.solved <= stats.issued
+            && stats.issued <= stats.total
+            && stats
+                .challenges
+                .iter()
+                .all(|p| matches!(p.0.status.as_str(), "unissued" | "issued" | "solved")),
+        "invalid account stats response"
+    );
+    if json {
+        println!("{}", serde_json::to_string(&stats)?);
+    } else {
+        println!(
+            "{}: {}/{} solved, {} issued",
+            stats.account.username, stats.solved, stats.total, stats.issued
+        );
+        let rows = stats
+            .challenges
+            .into_iter()
+            .map(|ctf::JsonObject(p)| vec![p.slug, p.status, p.difficulty, p.title])
+            .collect::<Vec<_>>();
+        ui::text_table(&["CHALLENGE", "STATUS", "DIFFICULTY", "TITLE"], &rows);
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -388,6 +791,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0.directory);
         }
+    }
+    #[test]
+    fn new_password_bounds_count_unicode_scalars_without_trimming() {
+        for ch in ["a", "\u{e9}", "\u{1f988}"] {
+            assert!(!password_valid(&ch.repeat(11)));
+            assert!(password_valid(&ch.repeat(12)));
+            assert!(password_valid(&ch.repeat(128)));
+            assert!(!password_valid(&ch.repeat(129)));
+        }
+        assert!(!password_valid(&"\u{e9}".repeat(6)));
+        assert!(password_valid(&"e\u{301}".repeat(6)));
+        assert!(password_valid(" soft coral breeze "));
+        assert!(!password_valid("valid-password\0"));
     }
 
     #[test]
@@ -490,5 +906,72 @@ mod tests {
         p.token = "ctfv_wrong-purpose".into();
         t.0.save(&p).unwrap();
         assert!(t.0.load().is_err());
+    }
+    #[test]
+    fn account_cli_parses_without_hardware_and_rejects_secrets_in_argv() {
+        use clap::Parser;
+        for args in [
+            vec!["infishark", "ctf", "account", "login", "alice@example.test"],
+            vec![
+                "infishark",
+                "ctf",
+                "account",
+                "verify",
+                "--url",
+                "http://127.0.0.1:9999",
+            ],
+            vec!["infishark", "ctf", "account", "logout", "--local"],
+            vec!["infishark", "ctf", "stats"],
+        ] {
+            assert!(crate::Cli::try_parse_from(args).is_ok());
+        }
+        for args in [
+            vec![
+                "infishark",
+                "ctf",
+                "account",
+                "login",
+                "alice@example.test",
+                "--password",
+                "unsafe",
+            ],
+            vec!["infishark", "ctf", "account", "verify", "--code", "unsafe"],
+            vec!["infishark", "ctf", "account", "logout", "--local", "--all"],
+        ] {
+            assert!(crate::Cli::try_parse_from(args).is_err());
+        }
+    }
+    #[test]
+    fn login_schema_rejects_array_duplicate_unknown_and_nested_array_fields() {
+        let p = profile();
+        let value = serde_json::json!({"token":p.token,"token_type":"Bearer","expires_at":p.expires_at,"account":p.account});
+        let valid = value.to_string();
+        assert!(serde_json::from_str::<ctf::JsonObject<Login>>(&valid).is_ok());
+        assert!(serde_json::from_str::<ctf::JsonObject<Login>>("[]").is_err());
+        let duplicate = valid.replacen(
+            "\"token_type\":\"Bearer\"",
+            "\"token_type\":\"Bearer\",\"token_type\":\"Bearer\"",
+            1,
+        );
+        assert!(serde_json::from_str::<ctf::JsonObject<Login>>(&duplicate).is_err());
+        let mut bad = value.clone();
+        bad["extra"] = true.into();
+        assert!(serde_json::from_str::<ctf::JsonObject<Login>>(&bad.to_string()).is_err());
+        let mut bad = value;
+        bad["account"] = serde_json::json!([
+            p.account.id,
+            p.account.email,
+            p.account.username,
+            p.account.created_at
+        ]);
+        assert!(serde_json::from_str::<ctf::JsonObject<Login>>(&bad.to_string()).is_err());
+    }
+    #[test]
+    fn diagnostics_never_echo_account_provider_bodies_or_secrets() {
+        for status in [400, 401, 409, 429, 503, 500] {
+            let message = status_error(status);
+            assert!(message.contains(&status.to_string()));
+            assert!(!message.contains("ctf_"));
+        }
     }
 }
