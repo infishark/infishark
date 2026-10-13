@@ -738,6 +738,10 @@ enum WifiCmd {
         /// Write events as JSON lines.
         #[arg(long)]
         capture: Option<String>,
+        /// Print AP, DHCP, and routing diagnostics (new firmware needed for
+        /// DHCP counters).
+        #[arg(long, short = 'v')]
+        verbose: bool,
         /// Override the pcap path. The default is `<datetime>.pcap` in the
         /// current directory. Not a monitor capture.
         #[arg(long)]
@@ -2319,6 +2323,7 @@ fn cmd_wifi(cli: &Cli, oui_db: Option<&str>, action: &WifiCmd) -> Result<()> {
             watch,
             watch_bytes,
             capture,
+            verbose,
             pcap,
         } => {
             use infishark::wifi_mitm::{WifiDnsMode, WifiHttpMode};
@@ -2381,7 +2386,7 @@ fn cmd_wifi(cli: &Cli, oui_db: Option<&str>, action: &WifiCmd) -> Result<()> {
                         .collect::<Result<Vec<_>>>()?,
                     watch_bytes: *watch_bytes,
                     capture: capture.clone(),
-                    verbose: false,
+                    verbose: *verbose,
                     pcap_path: pcap.clone(),
                 },
             )

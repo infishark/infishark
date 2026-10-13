@@ -276,7 +276,7 @@ pub fn run(mut dev: Device, opts: Opts) -> Result<()> {
     let sp = (!opts.verbose).then(|| ui::Spinner::start("associating"));
     let started = dev.wifi_mitm_start(&spec, |v| {
         if opts.verbose && v.get("type").and_then(|t| t.as_str()) == Some("phase") {
-            eprintln!("{v}");
+            crate::log::info(event_line(&v));
         }
     });
     if let Some(sp) = sp {
@@ -329,43 +329,85 @@ pub fn run(mut dev: Device, opts: Opts) -> Result<()> {
         None => None,
     };
 
-    eprintln!("{ident}");
-    let end = (|| -> Result<()> {
-        while crate::signals::RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
-            match dev.next_event() {
-                Ok((protocol::EVT_WIFI_MITM, payload)) => {
-                    let event: serde_json::Value = serde_json::from_slice(&payload)?;
-                    if let Some(writer) = capture.as_mut() {
-                        append_ndjson(writer, &event)?;
-                    }
-                    if let Some(writer) = pcap_out.as_mut() {
-                        append_pcap(writer, &event)?;
-                    }
-                    if event.get("held").and_then(|value| value.as_bool()) == Some(true) {
-                        if let Some(id) = event.get("id").and_then(|value| value.as_u64()) {
-                            dev.wifi_mitm_action(id as u16, WifiMitmAction::Allow)?;
-                        }
-                    }
-                    if event.get("type").and_then(|value| value.as_str()) != Some("flow") {
-                        eprintln!("{event}");
-                    }
-                }
-                Ok(_) | Err(infishark::Error::Timeout) => {}
-                Err(infishark::Error::Interrupted) => return Ok(()),
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
-    })();
+    let ssid = ident.get("ap_ssid").and_then(|v| v.as_str()).unwrap_or("?");
+    let ip = ident
+        .get("ap_ip")
+        .and_then(|v| v.as_str())
+        .unwrap_or("192.168.4.1");
+    let dns = ident
+        .get("dns")
+        .and_then(|v| v.as_str())
+        .unwrap_or(spec.dns.as_str());
+    let auth = if ident
+        .get("open")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(spec.pass.is_empty() && !spec.pass_from_upstream)
+    {
+        "open"
+    } else {
+        "wpa2"
+    };
+    let steer = if spec.steer { "  deauth" } else { "" };
+
+    let mut view = View {
+        ssid: ssid.to_string(),
+        ip: ip.to_string(),
+        auth: format!("{auth}  dns={dns}{steer}"),
+        channel: ident.get("channel").and_then(|n| n.as_u64()).unwrap_or(0),
+        clients: 0,
+        rx: 0,
+        tx: 0,
+        kbps: 0,
+        prev_bytes: 0,
+        prev_at: Instant::now(),
+        last: String::new(),
+        site: String::new(),
+        pcap: Some(pcap_path.clone()),
+        start: Instant::now(),
+    };
+    let mut status = ui::StatusBlock::new();
+    let end = live(
+        &mut dev,
+        &mut view,
+        &mut status,
+        &mut capture,
+        &mut pcap_out,
+        opts.verbose,
+    );
+    status.clear();
     let _ = dev.stop_current_task();
-    if let Some(writer) = pcap_out.as_mut() {
-        let _ = writer.flush();
+    if let Ok(v) = dev.wifi_mitm_control(&serde_json::json!({"op": "status"})) {
+        apply_status(&mut view, &v);
     }
-    if let Some(writer) = capture.as_mut() {
-        let _ = writer.flush();
+    crate::log::ok(format!(
+        "stopped  {}  {} clients  rx={} tx={}",
+        fmt_rate(view.kbps),
+        view.clients,
+        view.rx,
+        view.tx
+    ));
+    match pcap_out.as_mut().map(|w| w.flush()).transpose() {
+        Ok(_) => eprintln!("saved to {}", ui::tty_text(&pcap_path)),
+        Err(e) => crate::log::warn(ui::tty_text(&format!("{pcap_path}: {e}"))),
     }
-    eprintln!("saved to {}", ui::tty_text(&pcap_path));
     end
+}
+
+struct View {
+    ssid: String,
+    ip: String,
+    auth: String,
+    channel: u64,
+    clients: u64,
+    rx: u64,
+    tx: u64,
+    kbps: u64,
+    prev_bytes: u64,
+    prev_at: Instant,
+    last: String,
+    site: String,
+    pcap: Option<String>,
+    start: Instant,
 }
 
 fn tighten_private(file: &File, path: &str) -> Result<()> {
@@ -487,6 +529,422 @@ fn pcap_writer(file: File) -> Result<BufWriter<File>> {
     Ok(w)
 }
 
+fn fmt_rate(kbps: u64) -> String {
+    if kbps >= 1000 {
+        format!("{:.1} Mbps", kbps as f64 / 1000.0)
+    } else {
+        format!("{kbps} kbps")
+    }
+}
+
+fn apply_status(view: &mut View, v: &serde_json::Value) {
+    if let Some(n) = v.get("clients").and_then(|n| n.as_u64()) {
+        view.clients = n;
+    }
+    if let Some(n) = v.get("channel").and_then(|n| n.as_u64()) {
+        view.channel = n;
+    }
+    let rx = v.pointer("/nat/rx_bytes").and_then(|n| n.as_u64());
+    let tx = v.pointer("/nat/tx_bytes").and_then(|n| n.as_u64());
+    if let (Some(rx), Some(tx)) = (rx, tx) {
+        let total = rx.saturating_add(tx);
+        let dt = view.prev_at.elapsed().as_secs_f64().max(0.05);
+        if total >= view.prev_bytes {
+            let bits = (total - view.prev_bytes) as f64 * 8.0;
+            view.kbps = (bits / dt / 1000.0) as u64;
+        }
+        view.prev_bytes = total;
+        view.prev_at = Instant::now();
+        view.rx = v
+            .pointer("/nat/rx_pkts")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(view.rx);
+        view.tx = v
+            .pointer("/nat/tx_pkts")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(view.tx);
+    }
+}
+
+fn draw_view(status: &mut ui::StatusBlock, view: &View) {
+    status.draw(&ui::status_frame(
+        "mitm",
+        view.start.elapsed(),
+        &view_lines(view),
+        None,
+    ));
+}
+
+fn view_lines(view: &View) -> Vec<String> {
+    let mut body = vec![
+        format!(
+            "{}  {}  {}  ch {}",
+            view.ssid, view.ip, view.auth, view.channel
+        ),
+        format!("clients  {}", view.clients),
+        format!(
+            "speed    {}   rx {}   tx {}",
+            fmt_rate(view.kbps),
+            view.rx,
+            view.tx
+        ),
+    ];
+    if !view.site.is_empty() {
+        body.push(format!("site     {}", view.site));
+    }
+    if let Some(path) = &view.pcap {
+        body.push(format!("pcap     {path}"));
+    }
+    if !view.last.is_empty() {
+        body.push(format!("last     {}", view.last));
+    }
+    body.into_iter().map(|line| ui::tty_text(&line)).collect()
+}
+
+fn diagnostic_line(v: &serde_json::Value) -> String {
+    let text = |key| ui::tty_text(v.get(key).and_then(|x| x.as_str()).unwrap_or("?"));
+    let num = |key| {
+        v.get(key)
+            .and_then(|x| x.as_u64())
+            .map_or("?".into(), |n| n.to_string())
+    };
+    let count = |path| {
+        v.pointer(path)
+            .and_then(|x| x.as_u64())
+            .map_or("?".into(), |n| n.to_string())
+    };
+    let signed = |path| {
+        v.pointer(path)
+            .and_then(|x| x.as_i64())
+            .map_or("?".into(), |n| n.to_string())
+    };
+    format!(
+        "phase={} upstream={} ssid={} ch={} ap={}/{} gw={} sta={} dhcp={} clients={}/{} denied={} dhcp_rx={} dhcp_tx={} dhcp_tx_fail={} dhcp_last_err={} heap_free={} heap_max_alloc={} rx={} tx={} tx_fail={}",
+        text("phase"),
+        text("upstream"),
+        text("ap_ssid"),
+        num("channel"),
+        text("ap_ip_actual"),
+        text("ap_netmask"),
+        text("ap_gateway"),
+        text("sta_ip"),
+        text("dhcp"),
+        num("clients"),
+        num("max_clients"),
+        num("denied"),
+        count("/dhcp_packets/rx"),
+        count("/dhcp_packets/tx"),
+        count("/dhcp_packets/tx_fail"),
+        signed("/dhcp_packets/last_err"),
+        num("heap_free"),
+        num("heap_max_alloc"),
+        count("/nat/rx_pkts"),
+        count("/nat/tx_pkts"),
+        count("/nat/tx_fail")
+    )
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::diagnostic_line;
+    use clap::Parser;
+
+    #[test]
+    fn verbose_flag_parses() {
+        let cli = crate::Cli::try_parse_from([
+            "infishark",
+            "wifi",
+            "mitm",
+            "test-ap",
+            "--upstream-none",
+            "--verbose",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(crate::Command::Wifi {
+                action: crate::WifiCmd::Mitm { verbose: true, .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn deauth_only_when_the_softap_clones_the_upstream_name() {
+        assert!(super::names_match_for_deauth(
+            "Wi-Fi Network",
+            "Wi-Fi Network"
+        ));
+        assert!(!super::names_match_for_deauth("ap", "Wi-Fi Network"));
+        assert!(!super::names_match_for_deauth("Wi-Fi Network", ""));
+        assert!(!super::names_match_for_deauth(
+            "wi-fi network",
+            "Wi-Fi Network"
+        ));
+    }
+
+    #[test]
+    fn concurrent_pcap_reservations_preserve_existing_captures() {
+        use rand::RngCore;
+        use std::sync::{Arc, Barrier};
+        let mut random = [0; 16];
+        rand::rngs::OsRng.fill_bytes(&mut random);
+        let dir = std::env::temp_dir().join(format!(
+            "infishark-pcap-{}",
+            infishark::hex::encode_lower(&random)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let stamp = super::format_stamp(1999, 12, 31, 23, 59, 59);
+        assert_eq!(stamp, "1999-12-31T235959");
+        let prefix = dir.join(stamp).to_str().unwrap().to_string();
+        let existing = format!("{prefix}.pcap");
+        std::fs::write(&existing, b"retained capture").unwrap();
+        let start = Arc::new(Barrier::new(2));
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let start = Arc::clone(&start);
+                let prefix = prefix.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    let (path, writer) = super::reserve_pcap(&prefix).unwrap();
+                    drop(writer);
+                    path
+                })
+            })
+            .collect();
+        let mut paths: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [format!("{prefix}-2.pcap"), format!("{prefix}-3.pcap")]
+        );
+        assert_eq!(std::fs::read(existing).unwrap(), b"retained capture");
+        for path in paths {
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), 24);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remote_text_cannot_control_mitm_terminal_output() {
+        let text = "remote\u{1b}]52;c;payload\u{7}\nnext";
+        let event = serde_json::json!({ "type": "site", "name": text });
+        assert!(!super::event_line(&event).chars().any(char::is_control));
+        let diagnostic = serde_json::json!({ "phase": text, "ap_ssid": text });
+        assert!(!diagnostic_line(&diagnostic).chars().any(char::is_control));
+        let view = super::View {
+            ssid: text.into(),
+            ip: text.into(),
+            auth: text.into(),
+            channel: 1,
+            clients: 0,
+            rx: 0,
+            tx: 0,
+            kbps: 0,
+            prev_bytes: 0,
+            prev_at: std::time::Instant::now(),
+            last: text.into(),
+            site: text.into(),
+            pcap: Some(text.into()),
+            start: std::time::Instant::now(),
+        };
+        assert!(
+            super::view_lines(&view)
+                .iter()
+                .all(|line| !line.chars().any(char::is_control))
+        );
+        assert_eq!(view.ssid, text);
+        let mut capture = Vec::new();
+        infishark::wifi_mitm::append_ndjson(&mut capture, &event).unwrap();
+        let captured: serde_json::Value = serde_json::from_slice(&capture).unwrap();
+        assert_eq!(captured["name"], text);
+    }
+
+    #[test]
+    fn utc_parts_reads_the_unix_epoch() {
+        assert_eq!(super::utc_parts(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(super::utc_parts(1_609_459_200), (2021, 1, 1, 0, 0, 0));
+    }
+
+    #[test]
+    fn prints_dhcp_and_ap_state_without_other_status_fields() {
+        let status = serde_json::json!({
+            "phase": "active", "upstream": "up", "channel": 6,
+            "ap_ip_actual": "192.168.4.1", "ap_gateway": "192.168.4.1",
+            "ap_netmask": "255.255.255.0", "sta_ip": "192.168.0.2",
+            "dhcp": "started", "clients": 1, "max_clients": 4,
+            "dhcp_packets": {"rx": 3, "tx": 2, "tx_fail": 1, "last_err": -12},
+            "heap_free": 32000, "heap_max_alloc": 10000,
+            "nat": {"rx_pkts": 4, "tx_pkts": 1, "tx_fail": 0},
+            "secret": "never-log-this"
+        });
+        let line = diagnostic_line(&status);
+        assert!(line.contains("dhcp=started clients=1/4 denied=? dhcp_rx=3 dhcp_tx=2"));
+        assert!(line.contains("ap=192.168.4.1/255.255.255.0"));
+        assert!(line.contains("dhcp_last_err=-12 heap_free=32000 heap_max_alloc=10000"));
+        assert!(!line.contains("never-log-this"));
+        assert!(diagnostic_line(&serde_json::json!({})).contains("dhcp_rx=?"));
+    }
+}
+
+fn live(
+    dev: &mut Device,
+    view: &mut View,
+    status: &mut ui::StatusBlock,
+    capture: &mut Option<BufWriter<File>>,
+    pcap_out: &mut Option<BufWriter<File>>,
+    verbose: bool,
+) -> Result<()> {
+    let mut last_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_draw = last_poll;
+    let mut last_diag = String::new();
+    let mut last_diag_at = Instant::now() - Duration::from_secs(5);
+    loop {
+        if !crate::signals::RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        if last_poll.elapsed() >= Duration::from_millis(500) {
+            match dev.wifi_mitm_control(&serde_json::json!({"op": "status"})) {
+                Ok(v) => {
+                    apply_status(view, &v);
+                    if verbose {
+                        let line = diagnostic_line(&v);
+                        if (line != last_diag && last_diag_at.elapsed() >= Duration::from_secs(1))
+                            || last_diag_at.elapsed() >= Duration::from_secs(5)
+                        {
+                            crate::log::info(&line);
+                            last_diag = line;
+                            last_diag_at = Instant::now();
+                        }
+                    }
+                }
+                Err(e) if verbose && last_diag_at.elapsed() >= Duration::from_secs(5) => {
+                    crate::log::warn(ui::tty_text(&format!("status poll failed: {e}")));
+                    last_diag_at = Instant::now();
+                }
+                Err(_) => {}
+            }
+            last_poll = Instant::now();
+        }
+        if last_draw.elapsed() >= Duration::from_millis(200) {
+            if !verbose {
+                draw_view(status, view);
+            }
+            if let Some(w) = pcap_out.as_mut() {
+                let _ = w.flush();
+            }
+            if let Some(w) = capture.as_mut() {
+                let _ = w.flush();
+            }
+            last_draw = Instant::now();
+        }
+        match dev.next_event() {
+            Ok((protocol::EVT_WIFI_MITM, payload)) => {
+                let v: serde_json::Value = match serde_json::from_slice(&payload) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::log::warn(format!("skipped a malformed MITM event: {e}"));
+                        continue;
+                    }
+                };
+                let line = event_line(&v);
+                if !line.is_empty() {
+                    view.last = line;
+                }
+
+                if verbose
+                    && matches!(
+                        v.get("type").and_then(|t| t.as_str()),
+                        Some("phase" | "client")
+                    )
+                {
+                    crate::log::info(&view.last);
+                }
+                if v.get("held").and_then(|h| h.as_bool()) == Some(true) {
+                    if let Some(id) = v.get("id").and_then(|n| n.as_u64()) {
+                        if let Err(e) = dev.wifi_mitm_action(id as u16, WifiMitmAction::Allow) {
+                            if format!("{e}").contains("unknown id") {
+                                view.last = format!("auto-allow {id}");
+                            } else {
+                                return Err(e.into());
+                            }
+                        }
+                    }
+                }
+                if let Some(w) = capture.as_mut() {
+                    if let Err(e) = append_ndjson(w, &v) {
+                        crate::log::warn(format!("capture write failed: {e}"));
+                    }
+                }
+                if let Some(w) = pcap_out.as_mut() {
+                    if let Err(e) = append_pcap(w, &v) {
+                        crate::log::warn(format!("pcap write failed: {e}"));
+                    }
+                }
+            }
+            Ok((protocol::EVT_PORTAL_REQUEST, payload)) => {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    view.last = format!(
+                        "http {} {}",
+                        v.get("method").and_then(|m| m.as_str()).unwrap_or("?"),
+                        v.get("path").and_then(|p| p.as_str()).unwrap_or("/")
+                    );
+                    if let Some(w) = capture.as_mut() {
+                        append_ndjson(w, &v)?;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(infishark::Error::Timeout) => {}
+            Err(infishark::Error::Interrupted) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn event_line(v: &serde_json::Value) -> String {
+    ui::tty_text(&match v.get("type").and_then(|t| t.as_str()) {
+        Some("phase") => format!(
+            "phase {} {}",
+            v.get("phase").and_then(|p| p.as_str()).unwrap_or("?"),
+            v.get("reason").and_then(|p| p.as_str()).unwrap_or("")
+        ),
+        Some("client") => format!(
+            "client {} {} {}",
+            v.get("event").and_then(|p| p.as_str()).unwrap_or("?"),
+            v.get("mac").and_then(|p| p.as_str()).unwrap_or("?"),
+            v.get("ip").and_then(|p| p.as_str()).unwrap_or("")
+        ),
+        Some("dns") => format!(
+            "dns {}",
+            v.get("name").and_then(|n| n.as_str()).unwrap_or("?")
+        ),
+        Some("site") => {
+            let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            if name.is_empty() {
+                String::new()
+            } else {
+                format!("site {name}")
+            }
+        }
+        Some("flow") => format!(
+            "flow {} {}:{}",
+            v.get("proto").and_then(|p| p.as_str()).unwrap_or("?"),
+            v.get("ip").and_then(|p| p.as_str()).unwrap_or("?"),
+            v.get("dport").and_then(|p| p.as_u64()).unwrap_or(0)
+        ),
+        _ => String::new(),
+    })
+}
+
 pub fn parse_block(text: &str) -> Result<[u8; 6]> {
     let parts: Vec<&str> = text.split(|c| c == ':' || c == '-').collect();
     if parts.len() != 6 {
@@ -543,62 +1001,4 @@ pub fn parse_watch(text: &str) -> Result<(Ipv4Addr, u16, &'static str, &'static 
         .rsplit_once(':')
         .ok_or_else(|| anyhow::anyhow!("watch must be ip:port[/tcp|udp][/in|out|both]"))?;
     Ok((ip.parse()?, port.parse()?, proto, dir))
-}
-
-#[cfg(test)]
-mod diagnostic_tests {
-    #[test]
-    fn concurrent_pcap_reservations_preserve_existing_captures() {
-        use rand::RngCore;
-        use std::sync::{Arc, Barrier};
-        let mut random = [0; 16];
-        rand::rngs::OsRng.fill_bytes(&mut random);
-        let dir = std::env::temp_dir().join(format!(
-            "infishark-pcap-{}",
-            infishark::hex::encode_lower(&random)
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        let stamp = super::format_stamp(1999, 12, 31, 23, 59, 59);
-        assert_eq!(stamp, "1999-12-31T235959");
-        let prefix = dir.join(stamp).to_str().unwrap().to_string();
-        let existing = format!("{prefix}.pcap");
-        std::fs::write(&existing, b"retained capture").unwrap();
-        let start = Arc::new(Barrier::new(2));
-        let workers: Vec<_> = (0..2)
-            .map(|_| {
-                let start = Arc::clone(&start);
-                let prefix = prefix.clone();
-                std::thread::spawn(move || {
-                    start.wait();
-                    let (path, writer) = super::reserve_pcap(&prefix).unwrap();
-                    drop(writer);
-                    path
-                })
-            })
-            .collect();
-        let mut paths: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
-        paths.sort();
-        assert_eq!(
-            paths,
-            [format!("{prefix}-2.pcap"), format!("{prefix}-3.pcap")]
-        );
-        assert_eq!(std::fs::read(existing).unwrap(), b"retained capture");
-        for path in paths {
-            assert_eq!(std::fs::metadata(&path).unwrap().len(), 24);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                assert_eq!(
-                    std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                    0o600
-                );
-            }
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-    #[test]
-    fn utc_parts_reads_the_unix_epoch() {
-        assert_eq!(super::utc_parts(0), (1970, 1, 1, 0, 0, 0));
-        assert_eq!(super::utc_parts(1_609_459_200), (2021, 1, 1, 0, 0, 0));
-    }
 }
