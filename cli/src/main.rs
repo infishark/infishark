@@ -2,6 +2,7 @@ mod adapter;
 mod bridge;
 mod crack;
 mod ctf;
+mod ctf_account;
 mod ctf_http;
 mod deauth;
 mod flash;
