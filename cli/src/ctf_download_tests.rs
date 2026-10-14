@@ -3,6 +3,50 @@ use std::net::TcpListener;
 use std::thread::JoinHandle;
 
 const IMAGE: &[u8] = b"\xe9CTF firmware\0\xff";
+type Response = (u16, Vec<u8>, String);
+
+fn serve(make: impl FnOnce(&str) -> Vec<Response>) -> (String, JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let responses = make(&base);
+    let worker = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (status, body, headers) in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buf[..n]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let length = String::from_utf8_lossy(&request[..header_end])
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            while request.len() < header_end + length {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buf[..n]);
+            }
+            requests.push(String::from_utf8(request).unwrap());
+            write!(socket, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n", body.len()).unwrap();
+            socket.write_all(&body).unwrap();
+        }
+        requests
+    });
+    (base, worker)
+}
 
 fn metadata(url: String) -> Firmware {
     Firmware {
@@ -97,6 +141,24 @@ fn grant(firmware: Firmware, expires_at: Option<i64>) -> Vec<u8> {
     serde_json::to_vec(&grant_value(firmware, expires_at)).unwrap()
 }
 
+fn catalog(firmware: Option<Firmware>) -> Vec<u8> {
+    serde_json::to_vec(&vec![Challenge {
+        slug: "gate".into(),
+        title: "Write then notify".into(),
+        difficulty: "medium".into(),
+        firmware,
+    }])
+    .unwrap()
+}
+
+fn opts(url: String) -> ApiOpts {
+    ApiOpts {
+        url: Some(url),
+        token: Some("player-secret".into()),
+        user: Some("alice".into()),
+    }
+}
+
 #[test]
 fn metadata_rejects_invalid_versions_sizes_digests_and_urls() {
     let valid = metadata("https://cdn.infishark.com/ctf/gate/2.bin".into());
@@ -142,6 +204,29 @@ fn metadata_rejects_invalid_versions_sizes_digests_and_urls() {
     firmware_url("http://[::1]:1234/2.bin").unwrap();
 }
 
+#[test]
+fn unknown_unpublished_and_legacy_catalogs_remain_public_without_guessing_urls() {
+    for (body, has_challenge) in [
+        (b"[]".to_vec(), false),
+        (catalog(None), true),
+        (
+            br#"[{"slug":"gate","title":"Write then notify","difficulty":"medium"}]"#.to_vec(),
+            true,
+        ),
+    ] {
+        let (base, worker) = serve(|_| vec![(200, body, String::new())]);
+        let list = Api::at(&base, "player-secret", "alice")
+            .challenges()
+            .unwrap();
+        assert_eq!(!list.is_empty(), has_challenge);
+        assert!(list.iter().all(|c| c.firmware.is_none()));
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /v1/challenges "));
+        assert!(!requests[0].to_ascii_lowercase().contains("authorization:"));
+    }
+}
+
 fn assert_safe_error(error: anyhow::Error) {
     for rendered in [format!("{error:#}"), format!("{error:?}")] {
         for secret in [
@@ -157,11 +242,258 @@ fn assert_safe_error(error: anyhow::Error) {
     }
 }
 
+#[test]
+fn grant_route_uses_account_or_explicit_bearer_and_empty_json() {
+    for token in ["ctf_account-secret", "player-secret"] {
+        let expiry = future_expiry();
+        let signed_url = signed_url_at(expiry - 300, 300);
+        let (base, worker) = serve(|_| {
+            vec![(
+                200,
+                grant(metadata(signed_url.clone()), Some(expiry)),
+                String::new(),
+            )]
+        });
+        let granted = Api::at(&base, token, "alice")
+            .firmware_grant("gate")
+            .unwrap();
+        assert_eq!(granted.firmware.url, signed_url);
+        granted.validate("gate").unwrap();
+        for debug in [format!("{granted:?}"), format!("{:?}", granted.firmware)] {
+            assert!(!debug.contains(SIGNED_ENDPOINT));
+            assert!(!debug.contains(SIGNATURE));
+            assert!(!debug.contains(ACCESS_KEY));
+        }
+        let report = granted.into_report();
+        assert_eq!(report.version, 2);
+        assert_eq!(report.url, "[redacted]");
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("X-Amz-"));
+        assert!(!json.contains(SIGNED_ENDPOINT));
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let (headers, body) = requests[0].split_once("\r\n\r\n").unwrap();
+        let headers = headers.to_ascii_lowercase();
+        assert!(headers.starts_with("post /v1/challenges/gate/firmware "));
+        assert!(headers.contains(&format!("authorization: bearer {token}")));
+        assert!(headers.contains("content-type: application/json"));
+        assert_eq!(headers.contains("x-user:"), !token.starts_with("ctf_"));
+        assert_eq!(body, "{}");
+    }
+    let api = Api {
+        url: "http://127.0.0.1:1".into(),
+        token: None,
+        user: "alice".into(),
+    };
+    assert!(
+        api.firmware_grant("gate")
+            .unwrap_err()
+            .to_string()
+            .contains("INFISHARK_CTF_TOKEN")
+    );
+    let api = Api::at("http://127.0.0.1:1", "ctf_secret", "alice");
+    assert!(
+        api.firmware_grant("../gate")
+            .unwrap_err()
+            .to_string()
+            .contains("invalid challenge slug")
+    );
+}
+
+#[test]
+fn grant_shape_requires_exact_objects_fields_and_integer_types() {
+    let expiry = future_expiry();
+    let valid = grant_value(metadata(signed_url_at(expiry - 300, 300)), Some(expiry));
+    let mut bodies = vec![
+        b"null".to_vec(),
+        b"[]".to_vec(),
+        b"\"must-not-escape\"".to_vec(),
+        b"{invalid provider-body".to_vec(),
+        serde_json::to_vec(&serde_json::json!([
+            "gate",
+            valid["firmware"],
+            valid["expires_at"]
+        ]))
+        .unwrap(),
+        format!("{} null", valid).into_bytes(),
+        valid
+            .to_string()
+            .replacen("{", "{\"challenge\":\"gate\",", 1)
+            .into_bytes(),
+    ];
+    for field in ["challenge", "firmware", "expires_at"] {
+        let mut value = valid.clone();
+        value.as_object_mut().unwrap().remove(field);
+        bodies.push(serde_json::to_vec(&value).unwrap());
+    }
+    for (field, value) in [
+        ("challenge", serde_json::json!(null)),
+        ("firmware", serde_json::json!(null)),
+        (
+            "firmware",
+            serde_json::json!([2, SIGNED_URL, valid["firmware"]["sha256"], IMAGE.len()]),
+        ),
+        ("expires_at", serde_json::json!("must-not-escape")),
+        ("expires_at", serde_json::json!(u64::MAX)),
+        ("expires_at", serde_json::json!(1.5)),
+        ("expires_at", serde_json::json!(true)),
+        ("extra", serde_json::json!(SIGNED_URL)),
+    ] {
+        let mut invalid = valid.clone();
+        invalid[field] = value;
+        bodies.push(serde_json::to_vec(&invalid).unwrap());
+    }
+    for field in ["version", "url", "sha256", "size_bytes"] {
+        let mut value = valid.clone();
+        value["firmware"].as_object_mut().unwrap().remove(field);
+        bodies.push(serde_json::to_vec(&value).unwrap());
+        let nested = valid["firmware"].to_string();
+        bodies.push(
+            valid
+                .to_string()
+                .replace(
+                    &nested,
+                    &nested.replacen(
+                        "{",
+                        &format!("{{\"{field}\":{},", valid["firmware"][field]),
+                        1,
+                    ),
+                )
+                .into_bytes(),
+        );
+    }
+    for (field, value) in [
+        ("version", serde_json::json!(u64::from(u32::MAX) + 1)),
+        ("version", serde_json::json!(-1)),
+        ("version", serde_json::json!(2.0)),
+        ("url", serde_json::json!(42)),
+        ("sha256", serde_json::json!(null)),
+        ("size_bytes", serde_json::json!(-1)),
+        ("size_bytes", serde_json::json!(1.5)),
+        ("extra", serde_json::json!(SIGNED_URL)),
+    ] {
+        let mut invalid = valid.clone();
+        invalid["firmware"][field] = value;
+        bodies.push(serde_json::to_vec(&invalid).unwrap());
+    }
+    for body in bodies {
+        let (base, worker) = serve(|_| vec![(200, body, String::new())]);
+        let error = Api::at(&base, "ctf_secret", "alice")
+            .firmware_grant("gate")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "invalid CTF firmware grant response");
+        assert_safe_error(error);
+        assert_eq!(worker.join().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn signed_grants_require_the_exact_canonical_s3_r2_account_host() {
+    let expiry = future_expiry();
+    let signed_url = signed_url_at(expiry - 300, 300);
+    for url in [
+        signed_url.replace("https://", "http://"),
+        signed_url.replace(
+            "0123456789abcdef0123456789abcdef.",
+            "0123456789abcdef0123456789abcde.",
+        ),
+        signed_url.replace(
+            "0123456789abcdef0123456789abcdef.",
+            "g123456789abcdef0123456789abcdef.",
+        ),
+        signed_url.replace("0123456789abcdef", "0123456789ABCDEF"),
+        signed_url.replace("r2.cloudflarestorage.com", "R2.cloudflarestorage.com"),
+        signed_url.replace(
+            "r2.cloudflarestorage.com",
+            "r2.cloudflarestorage.com.evil.example",
+        ),
+        signed_url.replace("r2.cloudflarestorage.com", "evil.r2.cloudflarestorage.com"),
+        signed_url.replace("r2.cloudflarestorage.com", "r2.cloudflarestorage.com."),
+        signed_url.replace("r2.cloudflarestorage.com", "eu.r2.cloudflarestorage.com"),
+        signed_url.replace("r2.cloudflarestorage.com", "r2.dev"),
+        signed_url.replace("r2.cloudflarestorage.com", "r2.cloudflarestorage.com:443"),
+        signed_url.replace("r2.cloudflarestorage.com", "r2.cloudflarestorage.com:8443"),
+        signed_url.replace("https://", "https://user:must-not-escape@"),
+        signed_url.replace("https://", "https://@"),
+        signed_url.replace("0123456789abcdef", "%30123456789abcdef"),
+        format!("{signed_url}#must-not-escape"),
+        signed_url.split_once('?').unwrap().0.to_string(),
+        format!("{}?", signed_url.split_once('?').unwrap().0),
+        "https://cdn.infishark.com/2.bin?X-Amz-Signature=must-not-escape".into(),
+        "http://127.0.0.1:1/2.bin?X-Amz-Signature=must-not-escape".into(),
+    ] {
+        let (base, worker) =
+            serve(|_| vec![(200, grant(metadata(url), Some(expiry)), String::new())]);
+        assert_safe_error(
+            Api::at(&base, "ctf_secret", "alice")
+                .firmware_grant("gate")
+                .unwrap_err(),
+        );
+        assert_eq!(worker.join().unwrap().len(), 1);
+    }
+    // A null expiry cannot disguise a signed URL as a public grant.
+    let (base, worker) = serve(|_| {
+        vec![(
+            200,
+            grant(
+                metadata("https://cdn.infishark.com/2.bin?x-amz-signature=must-not-escape".into()),
+                None,
+            ),
+            String::new(),
+        )]
+    });
+    assert_safe_error(
+        Api::at(&base, "ctf_secret", "alice")
+            .firmware_grant("gate")
+            .unwrap_err(),
+    );
+    worker.join().unwrap();
+}
+
 fn decoded_grant(url: String, expiry: i64) -> FirmwareGrant {
     let JsonObject(granted) =
         serde_json::from_slice::<JsonObject<FirmwareGrant>>(&grant(metadata(url), Some(expiry)))
             .unwrap();
     granted
+}
+
+#[test]
+fn signed_grants_bind_the_canonical_bucket_challenge_and_version_path() {
+    let expiry = future_expiry();
+    let signed_url = signed_url_at(expiry - 300, 300);
+    for path in [
+        "/ctf/gate/2.bin",
+        "/firmware-bucket/ctf/other/2.bin",
+        "/firmware-bucket/ctf/gate/3.bin",
+        "/firmware-bucket/ctf/gate/02.bin",
+        "/firmware-bucket/ctf/gate/2.bin/",
+        "/firmware-bucket/ctf/gate/2.bin/extra",
+        "/firmware-bucket/ctf/%67ate/2.bin",
+        "/firmware-bucket/ctf/gate%2F2.bin",
+        "/firmware-bucket/ctf/gate/../gate/2.bin",
+        "/firmware-bucket/ctf/gate/%2e%2e/gate/2.bin",
+        "//ctf/gate/2.bin",
+        "/x/ctf/gate/2.bin",
+        "/UPPER/ctf/gate/2.bin",
+        "/firmware..bucket/ctf/gate/2.bin",
+        "/127.0.0.1/ctf/gate/2.bin",
+        "/%66irmware-bucket/ctf/gate/2.bin",
+        "/firmware-bucket/ctf/gate/2.bin%00",
+    ] {
+        let url = signed_url.replace("/firmware-bucket/ctf/gate/2.bin", path);
+        let (base, worker) =
+            serve(|_| vec![(200, grant(metadata(url), Some(expiry)), String::new())]);
+        assert_safe_error(
+            Api::at(&base, "ctf_secret", "alice")
+                .firmware_grant("gate")
+                .unwrap_err(),
+        );
+        assert_eq!(worker.join().unwrap().len(), 1);
+    }
+    for bucket in ["abc", "firmware.bucket", "firmware-bucket"] {
+        let url = signed_url.replace("/firmware-bucket/", &format!("/{bucket}/"));
+        decoded_grant(url, expiry).validate("gate").unwrap();
+    }
 }
 
 fn replace_signed_query(url: &str, name: &str, replacement: Option<&str>) -> String {
@@ -340,4 +672,104 @@ fn sigv4_dates_use_real_utc_calendar_days_and_exact_format() {
     ] {
         assert_eq!(sigv4_timestamp(date), None);
     }
+}
+
+#[test]
+fn hints_are_public_selected_and_validate_response() {
+    let (base, worker) = serve(|_| {
+        vec![(
+            200,
+            br#"{"challenge":"gate","level":2,"total":3,"text":"Reverse byte order."}"#.to_vec(),
+            String::new(),
+        )]
+    });
+    let api = Api {
+        url: base,
+        token: Some("player-secret".into()),
+        user: "alice".into(),
+    };
+    let hint = api.hint("gate", 2).unwrap();
+    assert_eq!(hint.text, "Reverse byte order.");
+    assert_eq!(hint.level, 2);
+    let request = worker.join().unwrap().pop().unwrap().to_ascii_lowercase();
+    assert!(request.starts_with("get /v1/challenges/gate/hints/2 "));
+    assert!(!request.contains("authorization:"));
+    assert!(!request.contains("x-user:"));
+    assert!(api.hint("../gate", 1).is_err());
+    assert!(api.hint("gate", 0).is_err());
+    let (base, worker) = serve(|_| {
+        vec![(
+            404,
+            b"private-provider-body available levels: 1-3".to_vec(),
+            String::new(),
+        )]
+    });
+    let api = Api {
+        url: base,
+        token: None,
+        user: "alice".into(),
+    };
+    let error = api.hint("gate", 4).unwrap_err().to_string();
+    assert!(error.contains("HTTP 404") && error.contains("earlier level"));
+    assert!(!error.contains("private-provider-body"));
+    worker.join().unwrap();
+    let (base, worker) = serve(|_| {
+        vec![(
+            200,
+            br#"{"challenge":"gate","level":3,"total":3,"text":"Wrong level."}"#.to_vec(),
+            String::new(),
+        )]
+    });
+    let api = Api {
+        url: base,
+        token: None,
+        user: "alice".into(),
+    };
+    assert!(
+        api.hint("gate", 1)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid hint response")
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn api_does_not_follow_redirects_with_player_identity() {
+    let (base, worker) = serve(|_| {
+        vec![(
+            302,
+            Vec::new(),
+            "Location: http://127.0.0.1:1/leak\r\n".into(),
+        )]
+    });
+    let api = Api {
+        url: base,
+        token: Some("player-secret".into()),
+        user: "alice".into(),
+    };
+    assert_eq!(
+        api.challenges().unwrap_err().to_string(),
+        "CTF server HTTP 302"
+    );
+    let request = worker.join().unwrap().pop().unwrap().to_ascii_lowercase();
+    assert!(!request.contains("authorization:"));
+    assert!(!request.contains("x-user:"));
+    let (base, worker) = serve(|_| {
+        vec![(
+            307,
+            Vec::new(),
+            "Location: http://127.0.0.1:1/leak\r\n".into(),
+        )]
+    });
+    let api = Api {
+        url: base,
+        token: Some("player-secret".into()),
+        user: "alice".into(),
+    };
+    assert_eq!(
+        api.issue("gate", &[9; 32]).unwrap_err().to_string(),
+        "CTF issue HTTP 307"
+    );
+    assert_eq!(worker.join().unwrap().len(), 1);
 }
