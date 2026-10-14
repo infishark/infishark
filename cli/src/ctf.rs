@@ -1378,6 +1378,90 @@ pub fn submit(opts: Submit) -> Result<()> {
     Ok(())
 }
 
+pub fn start(opts: Start) -> Result<()> {
+    signals::install_sigint();
+    ensure_running()?;
+    let spec = resolve_start(&opts.target, opts.bin.as_deref(), opts.local)?;
+    let local = opts.local || spec.slug.is_none();
+    let prepared = prepare_start(&spec, local, &opts.api);
+    ensure_running()?;
+    let prepared = prepared?;
+    if !opts.yes && !opts.json && std::io::stdin().is_terminal() {
+        let line = ui::prompt_line(&format!(
+            "flash {} and start CTF? [y/N] ",
+            prepared.bin.display()
+        ))?;
+        match line.trim() {
+            "y" | "Y" | "yes" => {}
+            _ => bail!("aborted"),
+        }
+    }
+    ensure_running()?;
+    let written = flash::write_local_image(&flash::Write {
+        bin: prepared.bin.clone(),
+        offset: None,
+        yes: true,
+        json: opts.json,
+        port: opts.port.clone(),
+    })?;
+    log::info("waiting for the box");
+    if !signals::sleep_while_running(Duration::from_secs(3)) {
+        return Err(signals::cancelled());
+    }
+    let mut dev = wait_box(Some(&written.port), opts.timeout_ms)?;
+    // This must be post-flash, including explicit .bin and --local starts.
+    let hello = read_box_hello(&mut dev, spec.slug.as_deref())?;
+    let (local_flag, reused) = if let Some(api) = &prepared.api {
+        (None, Some(provision_issued(&mut dev, api, &hello)?))
+    } else {
+        let flag = gen_flag();
+        provision_local(&mut dev, &hello, &flag)?;
+        (Some(flag), None)
+    };
+    drop(dev);
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "loaded": true,
+                "challenge": hello.slug,
+                "reused": reused,
+                "local": local,
+                "firmware": prepared.firmware,
+            })
+        );
+        return Ok(());
+    }
+    if let Some(flag) = local_flag {
+        wait_submit(&flag)
+    } else {
+        let slug = spec.slug.as_deref().context("missing challenge slug")?;
+        eprintln!("{}", server_next(slug));
+        Ok(())
+    }
+}
+
+pub fn load(opts: LoadOpts) -> Result<()> {
+    signals::install_sigint();
+    ensure_running()?;
+    if let Some(slug) = &opts.slug {
+        check_slug(slug)?;
+    }
+    log::info("waiting for the box");
+    let mut dev = wait_box(opts.port.as_deref(), opts.timeout_ms)?;
+    let hello = read_box_hello(&mut dev, opts.slug.as_deref())?;
+    let api = Api::authorized(&opts.api)?;
+    let reused = provision_issued(&mut dev, &api, &hello)?;
+    drop(dev);
+    if opts.json {
+        println!("{}", load_report(&hello.slug, reused));
+        return Ok(());
+    }
+    log::ok("box is up");
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "ctf_download_tests.rs"]
 mod download_tests;

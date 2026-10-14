@@ -6,6 +6,25 @@ fn hello(slug: &str) -> serde_json::Value {
 }
 
 #[test]
+fn load_cli_accepts_auto_detect_or_optional_assertion() {
+    use clap::Parser;
+    for (argv, expected) in [
+        (vec!["infishark", "ctf", "load"], None),
+        (vec!["infishark", "ctf", "load", "gate"], Some("gate")),
+    ] {
+        let cli = crate::Cli::try_parse_from(argv).unwrap();
+        match cli.command.unwrap() {
+            crate::Command::Ctf {
+                action: crate::CtfCmd::Load { slug, .. },
+            } => {
+                assert_eq!(slug.as_deref(), expected);
+            }
+            _ => panic!("wrong command"),
+        }
+    }
+}
+
+#[test]
 fn hello_detects_identity_without_fallback_and_checks_assertion() {
     let valid = hello("gate");
     assert_eq!(box_hello(&valid, None).unwrap().slug, "gate");

@@ -277,6 +277,21 @@ enum CtfCmd {
         #[command(flatten)]
         api: CtfApiOpts,
     },
+    /// Download and verify a box, flash it, and load a RAM flag.
+    Start {
+        /// Challenge slug, or a .bin path with --local.
+        target: String,
+        /// Optional local .bin override; required with --local.
+        bin: Option<PathBuf>,
+        /// Skip the CTF server; generate a local flag and wait at flag>.
+        #[arg(long)]
+        local: bool,
+        /// Skip the confirm prompt.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        #[command(flatten)]
+        api: CtfApiOpts,
+    },
     /// Request one staged hint; later levels reveal more detail.
     Hint {
         /// Challenge slug.
@@ -284,6 +299,13 @@ enum CtfCmd {
         /// Hint level (starts at 1).
         #[arg(default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         level: u32,
+        #[command(flatten)]
+        api: CtfApiOpts,
+    },
+    /// Reload the connected CTF challenge (auto-detected from firmware).
+    Load {
+        /// Optional assertion: must match the connected firmware's challenge.
+        slug: Option<String>,
         #[command(flatten)]
         api: CtfApiOpts,
     },
@@ -1417,6 +1439,29 @@ fn dispatch(cli: &Cli, command: &Command) -> Result<()> {
             CtfCmd::Hint { slug, level, api } => {
                 crate::ctf::hint(slug, *level, cli.json, api_opts(api))
             }
+            CtfCmd::Start {
+                target,
+                bin,
+                local,
+                yes,
+                api,
+            } => crate::ctf::start(crate::ctf::Start {
+                target: target.clone(),
+                bin: bin.clone(),
+                local: *local,
+                yes: *yes,
+                json: cli.json,
+                port: cli.port.clone(),
+                timeout_ms: cli.timeout_ms,
+                api: api_opts(api),
+            }),
+            CtfCmd::Load { slug, api } => crate::ctf::load(crate::ctf::LoadOpts {
+                slug: slug.clone(),
+                json: cli.json,
+                port: cli.port.clone(),
+                timeout_ms: cli.timeout_ms,
+                api: api_opts(api),
+            }),
             CtfCmd::Submit {
                 challenge,
                 flag,
