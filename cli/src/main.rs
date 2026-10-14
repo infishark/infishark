@@ -302,6 +302,8 @@ enum CtfCmd {
         #[command(flatten)]
         api: CtfApiOpts,
     },
+    /// Restart the box like the left+right button chord; keep its loaded flag.
+    Reset,
     /// Reload the connected CTF challenge (auto-detected from firmware).
     Load {
         /// Optional assertion: must match the connected firmware's challenge.
@@ -1436,6 +1438,7 @@ fn dispatch(cli: &Cli, command: &Command) -> Result<()> {
             }
             CtfCmd::Stats { api } => crate::ctf_account::stats(cli.json, api_opts(api)),
             CtfCmd::Challenges { api } => crate::ctf::challenges(cli.json, api_opts(api)),
+            CtfCmd::Reset => crate::ctf::reset(cli.json, cli.port.as_deref(), cli.timeout_ms),
             CtfCmd::Hint { slug, level, api } => {
                 crate::ctf::hint(slug, *level, cli.json, api_opts(api))
             }

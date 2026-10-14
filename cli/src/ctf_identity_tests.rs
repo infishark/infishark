@@ -183,3 +183,20 @@ fn load_recheck_requires_both_original_boot_key_and_slug() {
         assert!(!error.contains(&hex::encode_lower(&after.key)));
     }
 }
+
+#[test]
+fn reset_must_preserve_challenge_identity() {
+    let before = BoxHello {
+        key: [1; 32],
+        slug: "gate".into(),
+    };
+    let mut after = hello("nameplate");
+    after["reset"] = serde_json::json!(true);
+    after["ready"] = serde_json::json!(true);
+    assert!(
+        check_reset_return(&before, true, &after)
+            .unwrap_err()
+            .to_string()
+            .contains("different challenge identity")
+    );
+}

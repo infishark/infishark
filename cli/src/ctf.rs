@@ -1442,6 +1442,93 @@ pub fn start(opts: Start) -> Result<()> {
     }
 }
 
+fn reset_hello(hello: &serde_json::Value) -> Result<(BoxHello, bool)> {
+    let identity = box_hello(hello, None)?;
+    if hello.get("reset") != Some(&serde_json::Value::Bool(true)) {
+        bail!(
+            "box firmware does not support flag-preserving reset; hold left+right and release, or install a reset-capable image"
+        );
+    }
+    let ready = hello
+        .get("ready")
+        .and_then(|v| v.as_bool())
+        .context("reset hello missing flag state")?;
+    Ok((identity, ready))
+}
+
+fn reset_ack(body: &serde_json::Value, ready: bool) -> Result<bool> {
+    if body.get("ok") != Some(&serde_json::Value::Bool(true)) {
+        bail!("device rejected CTF reset");
+    }
+    let kept = body
+        .get("kept")
+        .and_then(|v| v.as_bool())
+        .context("reset acknowledgement missing flag state")?;
+    if kept != ready {
+        bail!("reset acknowledgement disagrees with the loaded flag state");
+    }
+    Ok(kept)
+}
+
+fn check_reset_return(before: &BoxHello, kept: bool, hello: &serde_json::Value) -> Result<()> {
+    let (after, ready) = reset_hello(hello)?;
+    if after.slug != before.slug {
+        bail!("box returned after reset with a different challenge identity");
+    }
+    if after.key == before.key {
+        bail!("box acknowledged reset but did not restart");
+    }
+    if ready != kept {
+        bail!("box returned after reset with an unexpected flag state");
+    }
+    Ok(())
+}
+
+pub fn reset(json: bool, port: Option<&str>, timeout_ms: u64) -> Result<()> {
+    signals::install_sigint();
+    ensure_running()?;
+    let mut dev = Device::open(port, timeout_ms.max(8_000))?;
+    let identity = dev
+        .firmware_identity()
+        .map_err(|e| device_error(e, "could not read box identity"))?;
+    if identity.mode != "ctf" {
+        bail!("ctf reset requires challenge firmware");
+    }
+    let hello = dev
+        .ctf_hello()
+        .map_err(|e| device_error(e, REFLASH_REQUIRED))?;
+    let (before, ready) = reset_hello(&hello)?;
+    let body = dev
+        .ctf_reset()
+        .map_err(|e| device_error(e, "ctf reset acknowledgement failed; reset was not retried (malformed response header/JSON or lost acknowledgement)"))?;
+    let kept = reset_ack(&body, ready)?;
+    let path = dev.port().to_string();
+    drop(dev);
+    log::info("waiting for the reset box");
+    if !signals::sleep_while_running(Duration::from_millis(500)) {
+        return Err(signals::cancelled());
+    }
+    let mut dev = wait_box(Some(&path), timeout_ms)?;
+    if dev.firmware_identity()?.serial != identity.serial {
+        bail!("a different Nano returned after reset");
+    }
+    let hello = dev
+        .ctf_hello()
+        .map_err(|e| device_error(e, REFLASH_REQUIRED))?;
+    check_reset_return(&before, kept, &hello)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"ok": true, "reset": true, "flag_preserved": kept})
+        );
+    } else if kept {
+        log::ok("box reset; loaded flag preserved");
+    } else {
+        log::ok("box reset; no flag was loaded");
+    }
+    Ok(())
+}
+
 pub fn load(opts: LoadOpts) -> Result<()> {
     signals::install_sigint();
     ensure_running()?;
@@ -1617,6 +1704,134 @@ mod tests {
         assert_eq!(infishark::protocol::CMD_CTF_HELLO, 0x0600);
         assert_eq!(infishark::protocol::CMD_CTF_LOAD, 0x0601);
         assert_eq!(infishark::protocol::CMD_CTF_RESET, 0x0602);
+    }
+
+    fn reset_hello_body(key: u8, ready: bool) -> serde_json::Value {
+        serde_json::json!({
+            "proto": 2,
+            "pub": hex::encode_lower(&[key; 32]),
+            "challenge": "gate",
+            "reset": true,
+            "ready": ready,
+        })
+    }
+
+    #[test]
+    fn reset_cli_parses_without_api_or_slug() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "infishark",
+            "--port",
+            "/dev/qa-nano",
+            "--json",
+            "ctf",
+            "reset",
+        ])
+        .unwrap();
+        assert_eq!(cli.port.as_deref(), Some("/dev/qa-nano"));
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Some(crate::Command::Ctf {
+                action: crate::CtfCmd::Reset
+            })
+        ));
+        assert!(crate::Cli::try_parse_from(["infishark", "ctf", "reset", "gate"]).is_err());
+    }
+
+    #[test]
+    fn reset_hello_rejects_old_firmware_before_command() {
+        let old = serde_json::json!({"proto": 2, "pub": hex::encode_lower(&[1; 32]), "challenge": "gate"});
+        let err = reset_hello(&old).unwrap_err().to_string();
+        assert!(
+            err.contains("does not support flag-preserving reset"),
+            "{err}"
+        );
+        assert!(err.contains("hold left+right"), "{err}");
+    }
+
+    #[test]
+    fn reset_hello_requires_exact_protocol_capability_key_and_state() {
+        for ready in [false, true] {
+            assert_eq!(
+                reset_hello(&reset_hello_body(1, ready)).unwrap(),
+                (
+                    BoxHello {
+                        key: [1; 32],
+                        slug: "gate".into()
+                    },
+                    ready
+                )
+            );
+        }
+        for (field, value) in [
+            ("proto", serde_json::json!(1)),
+            ("proto", serde_json::json!("2")),
+            ("reset", serde_json::json!(false)),
+            ("reset", serde_json::json!("true")),
+            ("pub", serde_json::json!("not hex")),
+            ("pub", serde_json::json!("ab")),
+            ("ready", serde_json::json!(null)),
+            ("ready", serde_json::json!(1)),
+        ] {
+            let mut hello = reset_hello_body(1, true);
+            hello[field] = value;
+            assert!(reset_hello(&hello).is_err(), "accepted {hello}");
+        }
+    }
+
+    #[test]
+    fn reset_ack_requires_success_and_consistent_flag_state() {
+        for ready in [false, true] {
+            assert_eq!(
+                reset_ack(&serde_json::json!({"ok": true, "kept": ready}), ready).unwrap(),
+                ready
+            );
+            assert!(reset_ack(&serde_json::json!({"ok": true, "kept": !ready}), ready).is_err());
+        }
+        for body in [
+            serde_json::json!({"ok": false, "kept": true}),
+            serde_json::json!({"ok": "true", "kept": true}),
+            serde_json::json!({"ok": true}),
+            serde_json::json!({"ok": true, "kept": "true"}),
+        ] {
+            assert!(reset_ack(&body, true).is_err(), "accepted {body}");
+        }
+    }
+
+    #[test]
+    fn reset_return_requires_reboot_and_preserved_flag_state() {
+        for kept in [false, true] {
+            check_reset_return(
+                &BoxHello {
+                    key: [1; 32],
+                    slug: "gate".into(),
+                },
+                kept,
+                &reset_hello_body(2, kept),
+            )
+            .unwrap();
+            let err = check_reset_return(
+                &BoxHello {
+                    key: [1; 32],
+                    slug: "gate".into(),
+                },
+                kept,
+                &reset_hello_body(1, kept),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("did not restart"));
+            let err = check_reset_return(
+                &BoxHello {
+                    key: [1; 32],
+                    slug: "gate".into(),
+                },
+                kept,
+                &reset_hello_body(2, !kept),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("unexpected flag state"));
+        }
     }
 
     #[test]
