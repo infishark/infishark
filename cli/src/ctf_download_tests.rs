@@ -160,6 +160,36 @@ fn opts(url: String) -> ApiOpts {
 }
 
 #[test]
+fn valid_download_is_private_and_removed_on_drop() {
+    let (base, worker) = serve(|_| {
+        vec![(
+            200,
+            IMAGE.to_vec(),
+            "Content-Type: application/octet-stream\r\n".into(),
+        )]
+    });
+    let image = download_firmware(&metadata(format!("{base}/2.bin"))).unwrap();
+    assert_eq!(std::fs::read(&image.bin).unwrap(), IMAGE);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&image.dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    let dir = image.dir.clone();
+    drop(image);
+    assert!(!dir.exists());
+    let request = worker.join().unwrap().pop().unwrap().to_ascii_lowercase();
+    assert!(request.starts_with("get /2.bin "));
+    assert!(request.contains(&format!("user-agent: {}", UA.to_ascii_lowercase())));
+    assert!(!request.contains("authorization:"));
+    assert!(!request.contains("x-user:"));
+    assert!(!request.contains("x-ctf-token:"));
+}
+
+#[test]
 fn metadata_rejects_invalid_versions_sizes_digests_and_urls() {
     let valid = metadata("https://cdn.infishark.com/ctf/gate/2.bin".into());
     validate_firmware(&valid).unwrap();
@@ -675,6 +705,159 @@ fn sigv4_dates_use_real_utc_calendar_days_and_exact_format() {
 }
 
 #[test]
+fn signed_downloads_never_redirect_or_send_player_credentials() {
+    // Test signed downloads over loopback after validating canonical grants
+    // separately.
+    for status in [301, 302, 303, 307, 308] {
+        let (base, worker) = serve(|base| {
+            vec![(
+                status,
+                b"provider-body".to_vec(),
+                format!("Location: {base}/leak?X-Amz-Signature=must-not-escape\r\n"),
+            )]
+        });
+        let url = firmware_url(&format!("{base}/2.bin?X-Amz-Signature=must-not-escape")).unwrap();
+        let error = download_firmware_from(&metadata(SIGNED_URL.into()), url, false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "signed firmware redirects are not allowed"
+        );
+        assert_safe_error(error);
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = requests[0].to_ascii_lowercase();
+        assert!(request.starts_with("get /2.bin?"));
+        for header in ["authorization:", "x-user:", "x-ctf-token:"] {
+            assert!(!request.contains(header));
+        }
+    }
+    let origin = firmware_url(SIGNED_URL).unwrap();
+    assert_eq!(
+        firmware_redirect(&origin, "/other.bin")
+            .unwrap_err()
+            .to_string(),
+        "signed firmware redirects are not allowed"
+    );
+    let public = firmware_url("https://cdn.infishark.com/2.bin").unwrap();
+    assert_safe_error(firmware_redirect(&public, SIGNED_URL).unwrap_err());
+}
+
+#[test]
+fn artifact_and_grant_transport_and_stream_errors_do_not_leak_urls() {
+    // Avoid releasing an ephemeral port that another parallel test may reuse.
+    let unreachable = "http://127.0.0.1:0";
+    let url = firmware_url(&format!(
+        "{unreachable}/2.bin?X-Amz-Signature=must-not-escape"
+    ))
+    .unwrap();
+    assert_safe_error(
+        download_firmware_from(&metadata(SIGNED_URL.into()), url, false).unwrap_err(),
+    );
+    assert_safe_error(
+        Api::at(
+            &format!("{unreachable}/must-not-escape"),
+            "ctf_secret",
+            "alice",
+        )
+        .firmware_grant("gate")
+        .unwrap_err(),
+    );
+    for status in [401, 403, 404, 503] {
+        let (base, worker) = serve(|_| {
+            vec![(
+                status,
+                format!("provider-body {SIGNED_URL}").into_bytes(),
+                String::new(),
+            )]
+        });
+        let url = firmware_url(&format!("{base}/2.bin?X-Amz-Signature=must-not-escape")).unwrap();
+        assert_safe_error(
+            download_firmware_from(&metadata(SIGNED_URL.into()), url, false).unwrap_err(),
+        );
+        worker.join().unwrap();
+    }
+    struct LeakyStream;
+    impl Read for LeakyStream {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other(SIGNED_URL))
+        }
+    }
+    let download = DownloadedFirmware::new().unwrap();
+    let dir = download.dir.clone();
+    assert_safe_error(
+        store_firmware(&metadata(SIGNED_URL.into()), LeakyStream, download).unwrap_err(),
+    );
+    assert!(!dir.exists());
+}
+
+#[test]
+fn relative_redirects_work_without_player_headers() {
+    let (base, worker) = serve(|_| {
+        vec![
+            (302, Vec::new(), "Location: /final.bin\r\n".into()),
+            (200, IMAGE.to_vec(), String::new()),
+        ]
+    });
+    let image = download_firmware(&metadata(format!("{base}/2.bin"))).unwrap();
+    assert_eq!(std::fs::read(&image.bin).unwrap(), IMAGE);
+    for request in worker.join().unwrap() {
+        let request = request.to_ascii_lowercase();
+        assert!(!request.contains("authorization:"));
+        assert!(!request.contains("x-user:"));
+    }
+}
+
+#[test]
+fn unsafe_redirects_and_redirect_loops_are_rejected() {
+    let (base, worker) = serve(|_| {
+        vec![(
+            302,
+            Vec::new(),
+            "Location: http://example.com/2.bin\r\n".into(),
+        )]
+    });
+    let err = download_firmware(&metadata(format!("{base}/2.bin")))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("HTTPS"), "{err}");
+    assert_eq!(worker.join().unwrap().len(), 1);
+    let (base, worker) = serve(|_| {
+        (0..6)
+            .map(|_| (302, Vec::new(), "Location: /2.bin\r\n".into()))
+            .collect()
+    });
+    let err = download_firmware(&metadata(format!("{base}/2.bin")))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("too many firmware redirects"), "{err}");
+    assert_eq!(worker.join().unwrap().len(), 6);
+}
+
+#[test]
+fn http_errors_and_truncated_streams_fail() {
+    for status in [404, 500, 206] {
+        let (base, worker) = serve(|_| vec![(status, b"unavailable".to_vec(), String::new())]);
+        assert!(download_firmware(&metadata(format!("{base}/2.bin"))).is_err());
+        worker.join().unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/2.bin", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        assert!(socket.read(&mut buf).unwrap() > 0);
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\nshort",
+            IMAGE.len()
+        )
+        .unwrap();
+    });
+    assert!(download_firmware(&metadata(url)).is_err());
+    worker.join().unwrap();
+}
+
+#[test]
 fn hints_are_public_selected_and_validate_response() {
     let (base, worker) = serve(|_| {
         vec![(
@@ -732,6 +915,55 @@ fn hints_are_public_selected_and_validate_response() {
             .contains("invalid hint response")
     );
     worker.join().unwrap();
+}
+
+#[test]
+fn failed_verification_removes_partial_files() {
+    for body in [
+        vec![0; IMAGE.len()],
+        IMAGE[..IMAGE.len() - 1].to_vec(),
+        [IMAGE, b"extra"].concat(),
+    ] {
+        let download = DownloadedFirmware::new().unwrap();
+        let dir = download.dir.clone();
+        let firmware = metadata("https://cdn.infishark.com/2.bin".into());
+        assert!(store_firmware(&firmware, body.as_slice(), download).is_err());
+        assert!(!dir.exists());
+    }
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("interrupted stream"))
+        }
+    }
+    let download = DownloadedFirmware::new().unwrap();
+    let dir = download.dir.clone();
+    assert!(
+        store_firmware(
+            &metadata("https://cdn.infishark.com/2.bin".into()),
+            Broken,
+            download
+        )
+        .is_err()
+    );
+    assert!(!dir.exists());
+}
+
+#[test]
+fn https_redirects_cannot_downgrade_even_to_loopback() {
+    let origin = firmware_url("https://cdn.infishark.com/ctf/gate/2.bin").unwrap();
+    assert!(
+        firmware_redirect(&origin, "http://127.0.0.1:1234/2.bin")
+            .unwrap_err()
+            .to_string()
+            .contains("cannot downgrade")
+    );
+    assert!(firmware_redirect(&origin, "http://example.com/2.bin").is_err());
+    assert_eq!(
+        firmware_redirect(&origin, "../3.bin").unwrap().as_str(),
+        "https://cdn.infishark.com/ctf/3.bin"
+    );
+    assert!(firmware_redirect(&origin, "https://user:secret@cdn.infishark.com/2.bin").is_err());
 }
 
 #[test]

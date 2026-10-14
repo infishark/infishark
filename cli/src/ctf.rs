@@ -784,6 +784,157 @@ fn validate_firmware(firmware: &Firmware) -> Result<Url> {
     firmware_url(&firmware.url)
 }
 
+#[derive(Debug)]
+struct DownloadedFirmware {
+    dir: PathBuf,
+    bin: PathBuf,
+}
+
+impl Drop for DownloadedFirmware {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl DownloadedFirmware {
+    fn new() -> Result<Self> {
+        let mut random = [0u8; 16];
+        OsRng.fill_bytes(&mut random);
+        let dir =
+            std::env::temp_dir().join(format!("infishark-ctf-{}", hex::encode_lower(&random)));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&dir)
+            .context("create private firmware download directory")?;
+        Ok(Self {
+            bin: dir.join("firmware.bin"),
+            dir,
+        })
+    }
+}
+
+fn firmware_redirect(url: &Url, location: &str) -> Result<Url> {
+    if signed_firmware_url(url) {
+        bail!("signed firmware redirects are not allowed");
+    }
+    let next = url
+        .join(location)
+        .map_err(|_| anyhow::anyhow!("invalid firmware redirect"))?;
+    let next = firmware_url(next.as_str())?;
+    if url.scheme() == "https" && next.scheme() != "https" {
+        bail!("firmware redirect cannot downgrade HTTPS");
+    }
+    if signed_firmware_url(&next) {
+        bail!("public firmware cannot redirect to signed firmware; request a grant");
+    }
+    Ok(next)
+}
+
+fn download_firmware(firmware: &Firmware) -> Result<DownloadedFirmware> {
+    let url = validate_firmware(firmware)?;
+    let signed = signed_firmware_url(&url);
+    if signed {
+        bail!("signed firmware download requires a validated CTF firmware grant");
+    }
+    download_firmware_from(firmware, url, true)
+}
+
+fn download_firmware_from(
+    firmware: &Firmware,
+    mut url: Url,
+    allow_redirects: bool,
+) -> Result<DownloadedFirmware> {
+    // This separate, unauthenticated agent must never inherit API credentials.
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(15))
+        .timeout(Duration::from_secs(90))
+        .build();
+    let mut redirects = 0;
+    let response = loop {
+        let response = match agent.get(url.as_str()).set("User-Agent", UA).call() {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+            // ureq's transport errors embed the full URL, including its signature.
+            Err(_) => {
+                bail!("CTF firmware download failed; check your connection or request a new grant")
+            }
+        };
+        match response.status() {
+            200 => break response,
+            301 | 302 | 303 | 307 | 308 => {
+                if !allow_redirects {
+                    bail!("signed firmware redirects are not allowed");
+                }
+                if redirects == 5 {
+                    bail!("too many firmware redirects");
+                }
+                let location = response
+                    .header("Location")
+                    .context("firmware redirect missing Location")?;
+                url = firmware_redirect(&url, location)?;
+                redirects += 1;
+            }
+            status => bail!("firmware download HTTP {status}; expected 200"),
+        }
+    };
+    store_firmware(firmware, response.into_reader(), DownloadedFirmware::new()?)
+}
+
+fn store_firmware(
+    firmware: &Firmware,
+    reader: impl Read,
+    download: DownloadedFirmware,
+) -> Result<DownloadedFirmware> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&download.bin)
+        .context("create firmware download file")?;
+    let mut reader = reader.take(firmware.size_bytes + 1);
+    let mut hash = Sha256::new();
+    let mut count = 0u64;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        // Stream errors can also carry transport details; discard their sources.
+        let n = reader
+            .read(&mut buf)
+            .map_err(|_| anyhow::anyhow!("could not read CTF firmware"))?;
+        if n == 0 {
+            break;
+        }
+        count += n as u64;
+        if count > firmware.size_bytes {
+            bail!(
+                "firmware size mismatch: expected {} bytes, received more",
+                firmware.size_bytes
+            );
+        }
+        hash.update(&buf[..n]);
+        file.write_all(&buf[..n]).context("write CTF firmware")?;
+    }
+    if count != firmware.size_bytes {
+        bail!(
+            "firmware size mismatch: expected {} bytes, got {count}",
+            firmware.size_bytes
+        );
+    }
+    let actual = hex::encode_lower(&hash.finalize());
+    if actual != firmware.sha256 {
+        bail!(
+            "firmware SHA-256 mismatch: expected {}, got {actual}",
+            firmware.sha256
+        );
+    }
+    file.flush().context("flush CTF firmware")?;
+    drop(file);
+    Ok(download)
+}
+
 pub fn gen_flag() -> String {
     let mut b = [0u8; 8];
     OsRng.fill_bytes(&mut b);
