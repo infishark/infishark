@@ -235,6 +235,71 @@ fn metadata_rejects_invalid_versions_sizes_digests_and_urls() {
 }
 
 #[test]
+fn preparation_verifies_firmware_with_authorized_grant_before_issue() {
+    let (base, worker) = serve(|base| {
+        vec![
+            (
+                200,
+                grant(metadata(format!("{base}/firmware/2.bin")), None),
+                String::new(),
+            ),
+            (200, IMAGE.to_vec(), String::new()),
+        ]
+    });
+    let spec = resolve_start("gate", None, false).unwrap();
+    let prepared = prepare_start(&spec, false, &opts(base)).unwrap();
+    assert_eq!(std::fs::read(&prepared.bin).unwrap(), IMAGE);
+    assert_eq!(prepared.firmware.as_ref().unwrap().version, 2);
+    assert!(prepared.api.is_some());
+    let path = prepared.bin.clone();
+    drop(prepared);
+    assert!(!path.exists());
+    let requests = worker.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    let (headers, body) = requests[0].split_once("\r\n\r\n").unwrap();
+    let headers = headers.to_ascii_lowercase();
+    assert!(headers.starts_with("post /v1/challenges/gate/firmware "));
+    assert!(headers.contains("authorization: bearer player-secret"));
+    assert!(headers.contains("content-type: application/json"));
+    assert_eq!(body, "{}");
+    assert!(requests[1].starts_with("GET /firmware/2.bin "));
+    let artifact = requests[1].to_ascii_lowercase();
+    for secret in ["player-secret", "authorization:", "x-user:", "x-ctf-token:"] {
+        assert!(!artifact.contains(secret));
+    }
+    assert!(requests.iter().all(|r| !r.contains("/issue ")));
+}
+
+#[test]
+fn corrupt_short_and_oversized_downloads_stop_before_issue() {
+    for (body, error) in [
+        (vec![0; IMAGE.len()], "SHA-256 mismatch"),
+        (IMAGE[..IMAGE.len() - 1].to_vec(), "size mismatch"),
+        ([IMAGE, b"extra"].concat(), "size mismatch"),
+    ] {
+        let (base, worker) = serve(|base| {
+            vec![
+                (
+                    200,
+                    grant(metadata(format!("{base}/2.bin")), None),
+                    String::new(),
+                ),
+                (200, body, String::new()),
+            ]
+        });
+        let spec = resolve_start("gate", None, false).unwrap();
+        let err = prepare_start(&spec, false, &opts(base))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(error), "{err}");
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("POST /v1/challenges/gate/firmware "));
+        assert!(requests.iter().all(|r| !r.contains("/issue ")));
+    }
+}
+
+#[test]
 fn unknown_unpublished_and_legacy_catalogs_remain_public_without_guessing_urls() {
     for (body, has_challenge) in [
         (b"[]".to_vec(), false),
@@ -255,6 +320,38 @@ fn unknown_unpublished_and_legacy_catalogs_remain_public_without_guessing_urls()
         assert!(requests[0].starts_with("GET /v1/challenges "));
         assert!(!requests[0].to_ascii_lowercase().contains("authorization:"));
     }
+}
+
+#[test]
+fn legacy_catalog_responses_are_not_accepted_as_grants() {
+    for body in [
+        b"[]".to_vec(),
+        catalog(None),
+        catalog(Some(metadata(SIGNED_URL.into()))),
+    ] {
+        let (base, worker) = serve(|_| vec![(200, body, String::new())]);
+        let spec = resolve_start("gate", None, false).unwrap();
+        let err = prepare_start(&spec, false, &opts(base)).unwrap_err();
+        assert_eq!(err.to_string(), "invalid CTF firmware grant response");
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /v1/challenges/gate/firmware "));
+    }
+}
+
+#[test]
+fn invalid_metadata_stops_before_download_or_issue() {
+    let (base, worker) = serve(|base| {
+        let mut firmware = metadata(format!("{base}/2.bin"));
+        firmware.size_bytes = MAX_FIRMWARE_SIZE + 1;
+        vec![(200, grant(firmware, None), String::new())]
+    });
+    let spec = resolve_start("gate", None, false).unwrap();
+    let err = prepare_start(&spec, false, &opts(base))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("app partition limit"), "{err}");
+    assert_eq!(worker.join().unwrap().len(), 1);
 }
 
 fn assert_safe_error(error: anyhow::Error) {
@@ -328,6 +425,35 @@ fn grant_route_uses_account_or_explicit_bearer_and_empty_json() {
             .to_string()
             .contains("invalid challenge slug")
     );
+}
+
+#[test]
+fn grant_http_errors_are_static_without_catalog_fallback_or_redirects() {
+    for (status, expected) in [
+        (401, "valid credentials"),
+        (403, "active membership"),
+        (404, "grant not found"),
+        (503, "billing or firmware artifact unavailable"),
+        (302, "HTTP 302"),
+        (307, "HTTP 307"),
+        (429, "HTTP 429"),
+        (500, "HTTP 500"),
+    ] {
+        let (base, worker) = serve(|base| {
+            vec![(
+                status,
+                format!("provider-body {SIGNED_URL}").into_bytes(),
+                format!("Location: {base}/leak?X-Amz-Signature=must-not-escape\r\n"),
+            )]
+        });
+        let spec = resolve_start("gate", None, false).unwrap();
+        let error = prepare_start(&spec, false, &opts(base)).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error:#}");
+        assert_safe_error(error);
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /v1/challenges/gate/firmware "));
+    }
 }
 
 #[test]
@@ -415,6 +541,66 @@ fn grant_shape_requires_exact_objects_fields_and_integer_types() {
         assert_safe_error(error);
         assert_eq!(worker.join().unwrap().len(), 1);
     }
+}
+
+#[test]
+fn grants_reject_expiry_mismatch_and_invalid_metadata_before_download() {
+    let expiry = future_expiry();
+    let valid = grant_value(metadata(signed_url_at(expiry - 300, 300)), Some(expiry));
+    let now = expiry - 300;
+    for (field, value) in [
+        ("challenge", serde_json::json!("must-not-escape")),
+        ("expires_at", serde_json::json!(-1)),
+        ("expires_at", serde_json::json!(i64::MIN)),
+        ("expires_at", serde_json::json!(i64::MAX)),
+        ("expires_at", serde_json::json!(now + 601)),
+        ("expires_at", serde_json::json!(0)),
+        ("expires_at", serde_json::json!(now - 1)),
+        ("expires_at", serde_json::json!(now)),
+        ("expires_at", serde_json::json!(null)),
+        ("version", serde_json::json!(0)),
+        ("size_bytes", serde_json::json!(0)),
+        ("size_bytes", serde_json::json!(MAX_FIRMWARE_SIZE + 1)),
+        ("size_bytes", serde_json::json!(u64::MAX)),
+        ("sha256", serde_json::json!("A".repeat(64))),
+        ("sha256", serde_json::json!("must-not-escape")),
+        (
+            "url",
+            serde_json::json!(format!(
+                "https://cdn.infishark.com/{}",
+                "a".repeat(MAX_FIRMWARE_URL_BYTES)
+            )),
+        ),
+    ] {
+        let mut invalid = valid.clone();
+        if ["challenge", "expires_at"].contains(&field) {
+            invalid[field] = value;
+        } else {
+            invalid["firmware"][field] = value;
+        }
+        let (base, worker) =
+            serve(|_| vec![(200, serde_json::to_vec(&invalid).unwrap(), String::new())]);
+        let spec = resolve_start("gate", None, false).unwrap();
+        assert_safe_error(prepare_start(&spec, false, &opts(base)).unwrap_err());
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /v1/challenges/gate/firmware "));
+    }
+    let (base, worker) = serve(|_| {
+        vec![(
+            200,
+            vec![b' '; (MAX_FIRMWARE_GRANT_BYTES + 1) as usize],
+            String::new(),
+        )]
+    });
+    assert_eq!(
+        Api::at(&base, "ctf_secret", "alice")
+            .firmware_grant("gate")
+            .unwrap_err()
+            .to_string(),
+        "CTF firmware grant response is too large"
+    );
+    worker.join().unwrap();
 }
 
 #[test]
@@ -705,6 +891,38 @@ fn sigv4_dates_use_real_utc_calendar_days_and_exact_format() {
 }
 
 #[test]
+fn explicit_images_still_require_membership_for_backend_issuance() {
+    let file = DownloadedFirmware::new().unwrap();
+    std::fs::write(&file.bin, IMAGE).unwrap();
+    let spec = resolve_start("gate", Some(&file.bin), false).unwrap();
+    let (base, worker) = serve(|_| {
+        vec![(
+            403,
+            format!("provider-body {SIGNED_URL}").into_bytes(),
+            String::new(),
+        )]
+    });
+    let prepared = prepare_start(&spec, false, &opts(base)).unwrap();
+    let error = prepared
+        .api
+        .as_ref()
+        .unwrap()
+        .issue("gate", &[9; 32])
+        .unwrap_err();
+    assert_eq!(error.to_string(), "CTF issue requires an active membership");
+    assert_safe_error(error);
+    let requests = worker.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("POST /v1/challenges/gate/issue "));
+    assert!(
+        requests[0]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer player-secret")
+    );
+    assert!(file.bin.exists());
+}
+
+#[test]
 fn signed_downloads_never_redirect_or_send_player_credentials() {
     // Test signed downloads over loopback after validating canonical grants
     // separately.
@@ -788,6 +1006,32 @@ fn artifact_and_grant_transport_and_stream_errors_do_not_leak_urls() {
         store_firmware(&metadata(SIGNED_URL.into()), LeakyStream, download).unwrap_err(),
     );
     assert!(!dir.exists());
+}
+
+#[test]
+fn local_override_skips_grants_and_local_mode_skips_api() {
+    let file = DownloadedFirmware::new().unwrap();
+    std::fs::write(&file.bin, IMAGE).unwrap();
+    let spec = resolve_start("gate", Some(&file.bin), false).unwrap();
+    // An unreachable API proves preparation of an override makes no requests.
+    let prepared = prepare_start(&spec, false, &opts("http://127.0.0.1:1".into())).unwrap();
+    assert_eq!(prepared.bin, file.bin);
+    assert!(prepared._download.is_none());
+    assert!(prepared.firmware.is_none());
+    assert!(prepared.api.is_some());
+    let local = prepare_start(
+        &spec,
+        true,
+        &ApiOpts {
+            url: Some("invalid".into()),
+            token: None,
+            user: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(local.bin, file.bin);
+    assert!(local.api.is_none());
+    assert!(file.bin.exists());
 }
 
 #[test]

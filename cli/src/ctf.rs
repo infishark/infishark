@@ -935,6 +935,96 @@ fn store_firmware(
     Ok(download)
 }
 
+#[derive(Debug, PartialEq)]
+struct StartSpec {
+    slug: Option<String>,
+    bin: Option<PathBuf>,
+}
+
+fn looks_like_bin(s: &str) -> bool {
+    Path::new(s).is_file() || s.ends_with(".bin") || s.ends_with(".BIN")
+}
+
+fn resolve_start(target: &str, bin: Option<&Path>, local: bool) -> Result<StartSpec> {
+    if looks_like_bin(target) {
+        if let Some(extra) = bin {
+            bail!("unexpected extra path {}", extra.display());
+        }
+        if local {
+            return Ok(StartSpec {
+                slug: None,
+                bin: Some(PathBuf::from(target)),
+            });
+        }
+        bail!(
+            "pass a challenge slug: infishark ctf start <slug> [bin]\n       or --local to skip the server"
+        );
+    }
+    check_slug(target)?;
+    if local && bin.is_none() {
+        bail!("--local requires a .bin: infishark ctf start {target} <bin> --local");
+    }
+    Ok(StartSpec {
+        slug: Some(target.to_string()),
+        bin: bin.map(Path::to_path_buf),
+    })
+}
+
+#[derive(Debug)]
+struct PreparedStart {
+    bin: PathBuf,
+    _download: Option<DownloadedFirmware>,
+    firmware: Option<Firmware>,
+    api: Option<Api>,
+}
+
+fn prepare_start(spec: &StartSpec, local: bool, opts: &ApiOpts) -> Result<PreparedStart> {
+    let api = if local {
+        None
+    } else {
+        Some(Api::authorized(opts)?)
+    };
+    if let Some(api) = &api {
+        api.require_token()?;
+    }
+    let mut firmware = None;
+    let mut download = None;
+    let bin = match &spec.bin {
+        Some(path) => path.clone(),
+        None => {
+            let api = api
+                .as_ref()
+                .context("firmware grant requires the CTF server")?;
+            let slug = spec.slug.as_deref().context("missing challenge slug")?;
+            let grant = api.firmware_grant(slug)?;
+            // Recheck expiry immediately before the artifact request.
+            let url = grant.validate(slug)?;
+            log::info(format!(
+                "downloading {slug} v{} ({} bytes)...",
+                grant.firmware.version, grant.firmware.size_bytes
+            ));
+            let image = if grant.expires_at.is_some() {
+                download_firmware_from(&grant.firmware, url, false)?
+            } else {
+                download_firmware(&grant.firmware)?
+            };
+            let path = image.bin.clone();
+            download = Some(image);
+            firmware = Some(grant.into_report());
+            log::ok("firmware size and SHA-256 verified");
+            path
+        }
+    };
+    flash::require_bin(&bin)?;
+    // Issuance must wait for the active post-flash boot key, not the old image.
+    Ok(PreparedStart {
+        bin,
+        _download: download,
+        firmware,
+        api,
+    })
+}
+
 pub fn gen_flag() -> String {
     let mut b = [0u8; 8];
     OsRng.fill_bytes(&mut b);
@@ -1236,6 +1326,37 @@ mod tests {
         assert!(err.contains("hex dump"), "{err}");
         let err = check_flag_shape("not a flag").unwrap_err().to_string();
         assert!(err.contains("flag{"), "{err}");
+    }
+
+    #[test]
+    fn resolve_start_slug_and_local_bin() {
+        let spec = resolve_start("flag_gatt", Some(Path::new("firmware.bin")), false).unwrap();
+        assert_eq!(
+            spec,
+            StartSpec {
+                slug: Some("flag_gatt".into()),
+                bin: Some(PathBuf::from("firmware.bin")),
+            }
+        );
+        let spec = resolve_start("firmware.bin", None, true).unwrap();
+        assert_eq!(
+            spec,
+            StartSpec {
+                slug: None,
+                bin: Some(PathBuf::from("firmware.bin")),
+            }
+        );
+        assert_eq!(
+            resolve_start("gate", None, false).unwrap(),
+            StartSpec {
+                slug: Some("gate".into()),
+                bin: None,
+            }
+        );
+        assert!(resolve_start("firmware.bin", None, false).is_err());
+        assert!(resolve_start("flag_gatt", None, true).is_err());
+        assert!(resolve_start("firmware.bin", Some(Path::new("a.bin")), true).is_err());
+        assert!(resolve_start("nope!", Some(Path::new("a.bin")), false).is_err());
     }
 
     #[test]
