@@ -8,6 +8,7 @@ use std::time::Duration;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Context, Result, bail};
+use infishark::Device;
 use infishark::hex;
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -18,6 +19,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::ctf_http::{USER_AGENT as UA, send, send_json};
 use crate::flash;
+use crate::signals::ensure_running;
+use crate::ui;
 use crate::{log, signals};
 
 pub const DEFAULT_URL: &str = "https://ctf.infishark.com";
@@ -1160,6 +1163,66 @@ fn check_load_identity(before: &BoxHello, after: &BoxHello) -> Result<()> {
     }
     if after.slug != before.slug {
         bail!("CTF challenge identity changed before LOAD");
+    }
+    Ok(())
+}
+
+pub fn challenges(json: bool, api: ApiOpts) -> Result<()> {
+    let list = Api::resolve(&api)?.challenges()?;
+    if json {
+        println!("{}", serde_json::to_string(&list)?);
+        return Ok(());
+    }
+    let rows = list
+        .into_iter()
+        .map(|c| vec![c.slug, c.difficulty, c.title])
+        .collect::<Vec<_>>();
+    ui::text_table(&["CHALLENGE", "DIFFICULTY", "TITLE"], &rows);
+    Ok(())
+}
+
+pub fn hint(slug: &str, level: u32, json: bool, api: ApiOpts) -> Result<()> {
+    let body = Api::resolve(&api)?.hint(slug, level)?;
+    if json {
+        println!("{}", serde_json::to_string(&body)?);
+    } else {
+        println!(
+            "hint {}/{} for {}: {}",
+            body.level,
+            body.total,
+            body.challenge,
+            body.text
+                .lines()
+                .map(ui::tty_text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        if body.level < body.total {
+            println!("more detail: infishark ctf hint {slug} {}", body.level + 1);
+        }
+    }
+    Ok(())
+}
+
+pub fn submit(opts: Submit) -> Result<()> {
+    if opts.challenge.starts_with("flag{") {
+        bail!("pass the slug first: infishark ctf submit <slug> flag{{...}}");
+    }
+    check_flag_shape(&opts.flag)?;
+    let body = Api::authorized(&opts.api)?.submit(&opts.challenge, opts.flag.trim())?;
+    if opts.json {
+        if !body.ok {
+            bail!("incorrect");
+        }
+        return crate::print_value(&serde_json::to_value(&body)?, true);
+    }
+    if !body.ok {
+        bail!("incorrect");
+    }
+    if body.already {
+        log::ok("already solved");
+    } else {
+        log::ok("correct");
     }
     Ok(())
 }

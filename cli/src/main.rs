@@ -272,6 +272,30 @@ enum CtfCmd {
         #[command(flatten)]
         api: CtfApiOpts,
     },
+    /// List challenges from the CTF server.
+    Challenges {
+        #[command(flatten)]
+        api: CtfApiOpts,
+    },
+    /// Request one staged hint; later levels reveal more detail.
+    Hint {
+        /// Challenge slug.
+        slug: String,
+        /// Hint level (starts at 1).
+        #[arg(default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        level: u32,
+        #[command(flatten)]
+        api: CtfApiOpts,
+    },
+    /// Submit a flag{...} string.
+    Submit {
+        /// Challenge slug.
+        challenge: String,
+        /// The flag string (flag{...}, not a hex dump).
+        flag: String,
+        #[command(flatten)]
+        api: CtfApiOpts,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1389,6 +1413,20 @@ fn dispatch(cli: &Cli, command: &Command) -> Result<()> {
                 crate::ctf_account::run(action, url.as_deref(), cli.json)
             }
             CtfCmd::Stats { api } => crate::ctf_account::stats(cli.json, api_opts(api)),
+            CtfCmd::Challenges { api } => crate::ctf::challenges(cli.json, api_opts(api)),
+            CtfCmd::Hint { slug, level, api } => {
+                crate::ctf::hint(slug, *level, cli.json, api_opts(api))
+            }
+            CtfCmd::Submit {
+                challenge,
+                flag,
+                api,
+            } => crate::ctf::submit(crate::ctf::Submit {
+                challenge: challenge.clone(),
+                flag: flag.clone(),
+                json: cli.json,
+                api: api_opts(api),
+            }),
         },
     }
 }
