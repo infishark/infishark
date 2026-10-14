@@ -1111,6 +1111,38 @@ fn load_json(load: &Load) -> serde_json::Value {
     })
 }
 
+fn wait_box(port: Option<&str>, timeout_ms: u64) -> Result<Device> {
+    let timeout = timeout_ms.max(8_000);
+    let mut last = String::new();
+    for i in 0..16 {
+        ensure_running()?;
+        match Device::open(port, timeout) {
+            Ok(mut d) => match d.firmware_identity() {
+                Ok(id) if id.mode == "ctf" => return Ok(d),
+                Ok(_) => {
+                    last = "firmware mode is not ctf".into();
+                }
+                Err(infishark::Error::Interrupted) => return Err(signals::cancelled()),
+                Err(_) => last = "could not read box identity".into(),
+            },
+            Err(infishark::Error::Interrupted) => return Err(signals::cancelled()),
+            Err(e) => last = e.to_string(),
+        }
+        if i + 1 < 16 && !signals::sleep_while_running(Duration::from_millis(750)) {
+            return Err(signals::cancelled());
+        }
+    }
+    bail!("CTF box did not come up ({last})");
+}
+
+fn device_error(error: infishark::Error, message: &str) -> anyhow::Error {
+    if matches!(error, infishark::Error::Interrupted) {
+        signals::cancelled()
+    } else {
+        anyhow::anyhow!("{message}")
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct BoxHello {
     key: [u8; 32],
@@ -1157,6 +1189,25 @@ fn box_hello(hello: &serde_json::Value, requested: Option<&str>) -> Result<BoxHe
     })
 }
 
+fn read_box_hello(dev: &mut Device, requested: Option<&str>) -> Result<BoxHello> {
+    // Suppress untrusted firmware error bodies; old images must never trigger
+    // fallback.
+    let hello = dev
+        .ctf_hello()
+        .map_err(|e| device_error(e, REFLASH_REQUIRED))?;
+    box_hello(&hello, requested)
+}
+
+fn send_load(dev: &mut Device, load: &serde_json::Value) -> Result<()> {
+    let resp = dev
+        .ctf_load(load)
+        .map_err(|e| device_error(e, "CTF LOAD failed; not retried"))?;
+    if resp.get("ok") != Some(&serde_json::Value::Bool(true)) {
+        bail!("device rejected CTF load");
+    }
+    Ok(())
+}
+
 fn check_load_identity(before: &BoxHello, after: &BoxHello) -> Result<()> {
     if after.key != before.key {
         bail!("CTF boot key changed before LOAD");
@@ -1165,6 +1216,106 @@ fn check_load_identity(before: &BoxHello, after: &BoxHello) -> Result<()> {
         bail!("CTF challenge identity changed before LOAD");
     }
     Ok(())
+}
+
+fn recheck_load_identity(dev: &mut Device, before: &BoxHello) -> Result<()> {
+    // No requested assertion here: its pre-issue error claims no issuance.
+    let after = read_box_hello(dev, None)?;
+    check_load_identity(before, &after)
+}
+
+fn provision_local(dev: &mut Device, hello: &BoxHello, flag: &str) -> Result<()> {
+    let load = seal(&hello.key, &hello.slug, flag.as_bytes())?;
+    recheck_load_identity(dev, hello).context(
+        "CTF identity recheck after local sealing failed; no LOAD sent; restart local provisioning",
+    )?;
+    send_load(dev, &load_json(&load))
+}
+
+fn provision_issued(dev: &mut Device, api: &Api, hello: &BoxHello) -> Result<bool> {
+    let slug = &hello.slug;
+    log::info(format!("issuing {slug}"));
+    let body = api.issue(slug, &hello.key)?;
+    ensure_running()?;
+    // The API round trip may span a reboot or an image/identity change.
+    // Check both bindings again before relaying, without retry or re-encryption.
+    recheck_load_identity(dev, hello)
+        .context("CTF identity recheck after API response failed; no LOAD sent; API may already have issued a flag; reconnect and run infishark ctf load")?;
+    // Do not decrypt, re-encrypt or retry: only the active box has the boot secret.
+    send_load(dev, &serde_json::to_value(&body.load)?)?;
+    log::ok(format!(
+        "loaded {slug}{}",
+        if body.reused { " (reused)" } else { "" }
+    ));
+    Ok(body.reused)
+}
+
+const SWITCH_ON: &str = "leave the switch on if you unplug the box. it keeps running on battery.";
+
+fn server_next(slug: &str) -> String {
+    format!(
+        "\
+box is up. attack it, then:
+  infishark ctf submit {slug} flag{{...}}
+stuck? infishark ctf hint {slug}
+{SWITCH_ON}
+if it powers off, plug it back in and:
+  infishark ctf load"
+    )
+}
+
+fn local_ready() -> String {
+    format!(
+        "\
+box is up. paste flag{{...}} when you have it.
+{SWITCH_ON}
+exit or :q leaves."
+    )
+}
+
+fn local_left() -> &'static str {
+    "left. this local flag is forgotten."
+}
+
+fn is_leave(line: &str) -> bool {
+    matches!(line, "exit" | "quit" | ":q" | ":q!")
+}
+
+fn load_report(slug: &str, reused: bool) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "loaded": true,
+        "challenge": slug,
+        "reused": reused,
+    })
+}
+
+fn wait_submit(flag: &str) -> Result<()> {
+    eprintln!("{}", local_ready());
+    loop {
+        let Some(line) = ui::prompt_line_eof("flag> ")? else {
+            eprintln!();
+            eprintln!("{}", local_left());
+            return Ok(());
+        };
+        let got = line.trim();
+        if got.is_empty() {
+            continue;
+        }
+        if is_leave(got) {
+            eprintln!("{}", local_left());
+            return Ok(());
+        }
+        if let Err(e) = check_flag_shape(got) {
+            log::warn(e);
+            continue;
+        }
+        if flags_eq(got, flag) {
+            log::ok("correct");
+            return Ok(());
+        }
+        log::warn("incorrect");
+    }
 }
 
 pub fn challenges(json: bool, api: ApiOpts) -> Result<()> {
@@ -1230,6 +1381,10 @@ pub fn submit(opts: Submit) -> Result<()> {
 #[cfg(test)]
 #[path = "ctf_download_tests.rs"]
 mod download_tests;
+
+#[cfg(test)]
+#[path = "ctf_identity_tests.rs"]
+mod identity_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1420,6 +1575,41 @@ mod tests {
         assert!(resolve_start("flag_gatt", None, true).is_err());
         assert!(resolve_start("firmware.bin", Some(Path::new("a.bin")), true).is_err());
         assert!(resolve_start("nope!", Some(Path::new("a.bin")), false).is_err());
+    }
+
+    #[test]
+    fn server_next_tells_you_to_load_again() {
+        let msg = server_next("gate");
+        assert!(msg.contains("infishark ctf submit gate flag{...}"), "{msg}");
+        assert!(msg.contains("infishark ctf load"), "{msg}");
+        assert!(msg.contains(SWITCH_ON), "{msg}");
+        assert!(!msg.contains("empty line"), "{msg}");
+        assert!(!msg.contains("box is back"), "{msg}");
+    }
+
+    #[test]
+    fn local_prompt_ignores_blank_and_names_quit() {
+        let msg = local_ready();
+        assert!(msg.contains(SWITCH_ON), "{msg}");
+        assert!(!msg.contains("blank line"), "{msg}");
+        assert!(msg.contains(":q"), "{msg}");
+        assert_eq!(local_left(), "left. this local flag is forgotten.");
+        assert!(is_leave("exit"));
+        assert!(is_leave(":q"));
+        assert!(is_leave(":q!"));
+        assert!(!is_leave(""));
+        assert!(!is_leave("flag{x}"));
+    }
+
+    #[test]
+    fn load_report_omits_the_flag() {
+        let v = load_report("gate", true);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["loaded"], true);
+        assert_eq!(v["challenge"], "gate");
+        assert_eq!(v["reused"], true);
+        let s = v.to_string();
+        assert!(!s.contains("flag{"), "{s}");
     }
 
     #[test]
