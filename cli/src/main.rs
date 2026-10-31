@@ -13,6 +13,9 @@ mod gatt_format;
 
 mod gatt_names;
 mod gatt_recon;
+
+mod gatt_watch;
+
 mod handshake;
 mod hid;
 mod hidraw;
@@ -4497,6 +4500,28 @@ fn char_set_spec(char: &str, value: &str, notify: bool) -> serde_json::Value {
     serde_json::json!({ "char": char, "value": value, "notify": notify })
 }
 
+
+/// Keep the legacy foreground NDJSON stream unless a human format was requested.
+fn stream_gatt_notifications(
+    out: &mut impl Write,
+    mut next: impl FnMut() -> Result<Option<infishark::GattNotification>>,
+    format: Option<ValueFormat>,
+    json: bool,
+) -> Result<()> {
+    loop {
+        let Some(note) = next()? else {
+            continue;
+        };
+        let line = if json || format.is_none() {
+            serde_json::to_string(&note)?
+        } else {
+            shell::notify_line(&note, format.unwrap_or_default())
+        };
+        writeln!(out, "{line}")?;
+        out.flush()?;
+    }
+}
+
 /// Write each item from `next` as one line of NDJSON to stdout, flushed for
 /// live pipes, until it errors (connection drop / interrupt).
 fn stream_ndjson<T: Serialize>(mut next: impl FnMut() -> Result<T>) -> Result<()> {
@@ -4721,3 +4746,116 @@ mod qol_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod gatt_format_tests {
+    use super::*;
+
+
+    #[test]
+    fn foreground_subscription_survives_quiet_polls_and_prints_the_next_value() {
+        let note = infishark::GattNotification {
+            characteristic: "2a19".into(),
+            handle: 12,
+            is_notify: true,
+            hex: "4f4b".into(),
+        };
+        let mut output = Vec::new();
+        let mut polls = 0;
+        let error = stream_gatt_notifications(
+            &mut output,
+            || {
+                polls += 1;
+                match polls {
+                    1 | 2 | 4 => Ok(None),
+                    3 => Ok(Some(note.clone())),
+                    _ => bail!("subscription ended"),
+                }
+            },
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(polls, 5);
+        assert_eq!(error.to_string(), "subscription ended");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output).unwrap(),
+            serde_json::json!(note)
+        );
+    }
+
+    #[test]
+    fn foreground_notifications_keep_legacy_json_and_flush_each_formatted_value() {
+        #[derive(Default)]
+        struct Output {
+            bytes: Vec<u8>,
+            flushes: usize,
+        }
+        impl Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+        let notes = vec![
+            infishark::GattNotification {
+                characteristic: "00002a4d-0000-1000-8000-00805f9b34fb".into(),
+                handle: 24,
+                is_notify: true,
+                hex: "4869".into(),
+            },
+            infishark::GattNotification {
+                characteristic: "00002a4d-0000-1000-8000-00805f9b34fb".into(),
+                handle: 24,
+                is_notify: false,
+                hex: "00ff".into(),
+            },
+        ];
+        for (format, json) in [
+            (None, false),
+            (Some(ValueFormat::Ascii), true),
+            (Some(ValueFormat::Auto), false),
+        ] {
+            let mut events = notes.clone().into_iter();
+            let mut output = Output::default();
+            let err = stream_gatt_notifications(
+                &mut output,
+                || {
+                    events
+                        .next()
+                        .map(Some)
+                        .ok_or_else(|| anyhow::anyhow!("disconnected"))
+                },
+                format,
+                json,
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), "disconnected");
+            assert_eq!(output.flushes, 2);
+            let text = String::from_utf8(output.bytes).unwrap();
+            if json || format.is_none() {
+                let values: Vec<serde_json::Value> = text
+                    .lines()
+                    .map(|s| serde_json::from_str(s).unwrap())
+                    .collect();
+                assert_eq!(
+                    values,
+                    notes
+                        .iter()
+                        .map(|n| serde_json::json!(n))
+                        .collect::<Vec<_>>()
+                );
+            } else {
+                assert_eq!(
+                    text,
+                    "[notify] 0x0018  0x2a4d  48 69  \"Hi\"\n[indicate] 0x0018  0x2a4d  00 FF\n"
+                );
+            }
+        }
+    }
+}
+
