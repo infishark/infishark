@@ -752,7 +752,6 @@ mod tests {
             uuid: uuid.into(),
             handle,
             name: name.into(),
-            service: String::new(),
             props: props.into(),
         }
     }

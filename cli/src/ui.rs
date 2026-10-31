@@ -408,6 +408,11 @@ pub fn ble_table(devs: &mut [BleDevice]) {
             right: false,
         },
         Col {
+            head: "connectable",
+            width: 11,
+            right: false,
+        },
+        Col {
             head: "rssi",
             width: 6,
             right: true,
@@ -434,9 +439,21 @@ pub fn ble_table(devs: &mut [BleDevice]) {
             } else {
                 d.rssi.to_string()
             };
+            let connectable = match ble_connectable(d) {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "unknown",
+            };
             Row {
                 shade: rssi_shade(d.rssi),
-                cells: vec![row.to_string(), name, d.address.clone(), rssi, vendor],
+                cells: vec![
+                    row.to_string(),
+                    name,
+                    d.address.clone(),
+                    connectable.into(),
+                    rssi,
+                    vendor,
+                ],
             }
         })
         .collect();
@@ -540,7 +557,6 @@ pub(crate) struct GattRow {
     pub uuid: String,
     pub handle: u16,
     pub name: String,
-    pub service: String,
     pub props: String,
 }
 
@@ -601,9 +617,6 @@ pub(crate) fn gatt_rejection_line(r: &GattRejection) -> String {
 pub(crate) fn gatt_rows(services: &[GattService]) -> Vec<GattRow> {
     let mut out = Vec::new();
     for s in services {
-        let service = crate::gatt_names::service(&s.uuid)
-            .map(str::to_string)
-            .unwrap_or_else(|| compact_uuid(&s.uuid));
         for c in &s.characteristics {
             out.push(GattRow {
                 uuid: c.uuid.clone(),
@@ -611,7 +624,6 @@ pub(crate) fn gatt_rows(services: &[GattService]) -> Vec<GattRow> {
                 name: crate::gatt_names::characteristic(&c.uuid)
                     .unwrap_or("<unknown>")
                     .to_string(),
-                service: service.clone(),
                 props: c.properties.join(","),
             });
         }
@@ -2029,14 +2041,11 @@ mod gatt_row_tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].uuid, "2a19");
         assert_eq!(rows[0].name, "Battery Level");
-        assert_eq!(rows[0].service, "Battery");
         assert_eq!(rows[0].props, "read,notify");
         assert_eq!(rows[0].handle, 14);
         assert_eq!(rows[1].uuid, "f00d");
         assert_eq!(rows[1].name, "<unknown>");
-        assert_eq!(rows[1].service, "Battery");
         assert_eq!(rows[2].name, "Manufacturer Name String");
-        assert_eq!(rows[2].service, "Device Information");
     }
 
     #[test]
@@ -2064,9 +2073,9 @@ mod gatt_row_tests {
             "svc 180f  [0x000f-0x0012]  Battery"
         );
         let rows = gatt_rows(&services);
-        assert_eq!(rows[0].service, "GAP");
+        assert_eq!(rows[0].uuid, "2a00");
+        assert_eq!(rows[1].uuid, "2a01");
         assert_eq!(rows[2].uuid, "2a19");
-        assert_eq!(rows[2].service, "Battery");
     }
 
     fn tok(s: &str) -> Vec<String> {

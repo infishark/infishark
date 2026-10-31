@@ -8,6 +8,9 @@ mod deauth;
 mod flash;
 mod fwota;
 mod gatt_assigned;
+
+mod gatt_format;
+
 mod gatt_names;
 mod gatt_recon;
 mod handshake;
@@ -36,6 +39,9 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
+
+
+use gatt_format::{ValueFormat, WriteFormat};
 
 use infishark::client::Device;
 use infishark::ir::IrCapture;

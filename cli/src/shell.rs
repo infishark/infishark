@@ -17,6 +17,9 @@ use infishark::Device;
 use infishark::model::GattNotification;
 use reedline::{Color, Prompt, PromptEditMode, PromptHistorySearch, Reedline, Signal};
 
+
+use crate::gatt_format::ValueFormat;
+
 use crate::ports::{DeviceIdent, PortEntry};
 use crate::signals::{RUNNING, install_sigint};
 use crate::{BleCmd, Cli, Command as CliCommand, DbOpts, GattCmd, dispatch, ports};
@@ -528,7 +531,7 @@ impl Shell {
         // Drain queued notifications until quiet so a stream cannot hold the prompt.
         for _ in 0..32 {
             match dev.poll_notification() {
-                Ok(Some(n)) => println!("{}", notify_line(&n)),
+                Ok(Some(n)) => println!("{}", notify_line(&n, ValueFormat::Hex)),
                 Err(infishark::Error::Json(e)) => {
                     println!("notify: {e}");
                     break;
@@ -607,14 +610,15 @@ impl Shell {
     }
 }
 
-fn notify_line(n: &GattNotification) -> String {
+pub(crate) fn notify_line(n: &GattNotification, format: ValueFormat) -> String {
     let kind = if n.is_notify { "notify" } else { "indicate" };
     let id = brief_uuid(&n.characteristic);
+    let value = format.render_hex(&n.hex);
     // Handle distinguishes two characteristics that share a UUID (HID Report).
     if n.handle == 0 {
-        format!("[{kind}] {id}  {}", n.hex)
+        format!("[{kind}] {id}  {value}")
     } else {
-        format!("[{kind}] {:#06x}  {id}  {}", n.handle, n.hex)
+        format!("[{kind}] {:#06x}  {id}  {value}", n.handle)
     }
 }
 
@@ -650,7 +654,7 @@ fn listen_loop(
                 None
             } else {
                 match d.poll_notification() {
-                    Ok(Some(n)) => Some(notify_line(&n)),
+                    Ok(Some(n)) => Some(notify_line(&n, ValueFormat::Hex)),
                     Ok(None) => None,
                     Err(infishark::Error::Timeout) | Err(infishark::Error::Interrupted) => None,
                     Err(infishark::Error::Json(e)) => Some(format!("notify: {e}")),
@@ -991,7 +995,10 @@ mod tests {
             is_notify: true,
             hex: "a1".into(),
         };
-        assert_eq!(notify_line(&n), "[notify] 0x0018  0x2a4d  a1");
+        assert_eq!(
+            notify_line(&n, ValueFormat::Hex),
+            "[notify] 0x0018  0x2a4d  a1"
+        );
     }
     #[test]
     fn account_status_does_not_change_device_or_peripheral_prompts() {
