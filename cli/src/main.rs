@@ -1317,28 +1317,51 @@ enum GattCmd {
         #[arg(long)]
         secure: bool,
         /// Connect without pairing.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["secure", "mitm", "sc", "io_cap", "passkey"])]
         no_pair: bool,
         /// Persist keys (bond/trust across reconnects). On for --secure and
         /// --mitm.
         #[arg(long)]
         bond: bool,
         /// Require MITM protection. The method comes from --io-cap.
-        /// Default is 0: the Nano shows a PIN for the peer to type.
+        /// Defaults to displaying a PIN; --passkey selects PIN input instead.
         #[arg(long)]
         mitm: bool,
-        /// Use LE Secure Connections. On for --secure and --mitm.
+        /// Request LE Secure Connections. Enabled whenever pairing is allowed.
         #[arg(long)]
         sc: bool,
         /// Pairing IO capability. 0 = Nano shows a PIN for the peer to type.
         /// 1 = both sides show the same number; nothing to type.
         /// 2 = peer shows a PIN; pass it with --passkey.
-        /// 3 = Just Works. Default is 0 with --mitm, and 3 otherwise.
-        #[arg(long)]
+        /// 3 = Just Works, 4 = display+input. Defaults to 2 with --passkey,
+        /// 0 with --mitm, and 3 for Just Works.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=4))]
         io_cap: Option<u8>,
-        /// Passkey to supply when the peer requests one.
-        #[arg(long)]
+        /// Pairing PIN (000000..999999). Defaults to input from the peer;
+        /// use --io-cap 0 to display a fixed PIN instead.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(0..=999999))]
         passkey: Option<u32>,
+    },
+    /// Show the current peer, encryption, authentication, and bond state.
+    Status,
+    /// Pair on the current GATT connection without reconnecting.
+    Pair {
+        /// Require authenticated (MITM-protected) pairing.
+        #[arg(long)]
+        mitm: bool,
+        /// Request LE Secure Connections (enabled by default).
+        #[arg(long, default_value_t = true)]
+        sc: bool,
+        /// Pairing IO capability: 0=display, 1=compare, 2=input, 3=none, 4=display+input.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=4))]
+        io_cap: Option<u8>,
+        /// Pairing PIN (000000..999999). Defaults to input from the peer;
+        /// use --io-cap 0 to display a fixed PIN instead.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(0..=999999))]
+        passkey: Option<u32>,
+        /// Pairing deadline in milliseconds (default: device pairing window).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        pair_timeout_ms: Option<u32>,
     },
     /// Discover characteristics and print them as a numbered table.
     Enum,
@@ -1353,20 +1376,30 @@ enum GattCmd {
     Read {
         /// UUID, a row # from the last `ble gatt enum`, or `all`.
         uuid: String,
+        /// Value display: hex, hex-spaced, ascii, bits, or auto (hex + readable text).
+        /// Defaults to auto in the shell, hex standalone. --json preserves hex.
+        #[arg(long, value_enum)]
+        format: Option<ValueFormat>,
     },
-    /// Write a hex value to a characteristic by UUID or enum row.
+    /// Write a value to a characteristic by UUID or enum row. Use --format
+    /// ascii for literal text; hex is the default.
     Write {
         /// Characteristic UUID, or a row # from the last `ble gatt enum`.
         uuid: String,
-        /// Value as hex, e.g. AF or 01020304.
+        /// Value as hex, or literal ASCII with --format ascii. Quote spaces.
         data: String,
+        /// Input encoding. ASCII sends exact bytes without decoding escapes
+        /// or appending a newline; non-ASCII text is rejected.
+        #[arg(long, value_enum, default_value_t = WriteFormat::Hex)]
+        format: WriteFormat,
         /// Write without a response.
         #[arg(long)]
         no_response: bool,
     },
     /// Subscribe and stream values until interrupted. In the shell, return
     /// immediately and keep listening. `all` subscribes every notify or
-    /// indicate row.
+    /// indicate row. The shell defaults to hex with readable text previews;
+    /// use --format hex for plain hex.
     Subscribe {
         /// UUID(s), row #s from the last `ble gatt enum`, or `all`.
         #[arg(required = true)]
@@ -1375,6 +1408,10 @@ enum GattCmd {
         /// row uses indications without this flag.
         #[arg(long)]
         indicate: bool,
+        /// Value display: hex, hex-spaced, ascii, bits, or auto (hex + readable text).
+        /// Defaults to auto in the shell, NDJSON standalone. --json preserves JSON.
+        #[arg(long, value_enum)]
+        format: Option<ValueFormat>,
     },
     /// Stop notifications/indications on a characteristic.
     Unsubscribe {
@@ -2864,18 +2901,25 @@ fn report_target_err(cli: &Cli, t: &ui::GattTarget, err: &str) {
     }
 }
 
-fn apply_gatt_read(cli: &Cli, dev: &mut Device, sel: &ui::GattSelection) -> Result<()> {
+fn apply_gatt_read(
+    cli: &Cli,
+    dev: &mut Device,
+    sel: &ui::GattSelection,
+    format: ValueFormat,
+) -> Result<()> {
     report_selection_misses(cli, sel);
     if !sel.bulk {
         let Some(t) = sel.targets.first() else {
             bail!("no characteristic could be read");
         };
-        let bytes = dev.gatt_read_at_with(&t.uuid, t.handle, |v| watch_pair(cli, v))?;
+        let bytes = dev
+            .gatt_read_at_with(&t.uuid, t.handle, |v| watch_pair(cli, v))
+            .map_err(|error| gatt_access_error(cli, error))?;
         let hex_s = hex::encode(&bytes);
         if cli.json {
             return print_value(&serde_json::json!({ "hex": hex_s }), true);
         }
-        println!("{hex_s}");
+        println!("{}", format.render(&bytes));
         return Ok(());
     }
     let mut values = Vec::new();
@@ -2886,7 +2930,7 @@ fn apply_gatt_read(cli: &Cli, dev: &mut Device, sel: &ui::GattSelection) -> Resu
                 ok += 1;
                 let hex_s = hex::encode(&bytes);
                 if !cli.json {
-                    println!("{}  {hex_s}", ui::gatt_target_label(t));
+                    println!("{}  {}", ui::gatt_target_label(t), format.render(&bytes));
                 }
                 values.push(serde_json::json!({
                     "n": t.row,
@@ -2897,7 +2941,7 @@ fn apply_gatt_read(cli: &Cli, dev: &mut Device, sel: &ui::GattSelection) -> Resu
                 }));
             }
             Err(e) => {
-                let msg = e.to_string();
+                let msg = gatt_access_error(cli, e).to_string();
                 report_target_err(cli, t, &msg);
                 values.push(serde_json::json!({
                     "n": t.row,
@@ -2927,13 +2971,17 @@ fn apply_gatt_read(cli: &Cli, dev: &mut Device, sel: &ui::GattSelection) -> Resu
     Ok(())
 }
 
-fn apply_gatt_subscribe(cli: &Cli, dev: &mut Device, sel: &ui::GattSelection) -> Result<()> {
+fn apply_gatt_subscribe(
+    cli: &Cli,
+    dev: &mut Device,
+    sel: &ui::GattSelection,
+) -> Result<Vec<ui::GattTarget>> {
     report_selection_misses(cli, sel);
-    let mut ok = 0usize;
+    let mut subscribed = Vec::new();
     for t in &sel.targets {
         match dev.gatt_subscribe_at(&t.uuid, t.handle, t.indicate) {
             Ok(()) => {
-                ok += 1;
+                subscribed.push(t.clone());
                 if sel.bulk && !cli.json {
                     let mode = if t.indicate { "indicate" } else { "notify" };
                     log::info(format!("{}  {mode}", ui::gatt_target_label(t)));
@@ -2947,10 +2995,10 @@ fn apply_gatt_subscribe(cli: &Cli, dev: &mut Device, sel: &ui::GattSelection) ->
             }
         }
     }
-    if ok == 0 {
+    if subscribed.is_empty() {
         bail!("subscribe failed");
     }
-    Ok(())
+    Ok(subscribed)
 }
 
 fn log_ble_connecting(address: &str, addr_type: u8) {
@@ -4295,6 +4343,9 @@ fn gatt_timeout(cli: &Cli, action: &GattCmd) -> u64 {
             // Auto-pair can still end in a 90s PIN after a short Just Works try.
             base.max(2 * (link + 4_000) + 110_000)
         }
+        GattCmd::Pair {
+            pair_timeout_ms, ..
+        } => base.max(pair_timeout_ms.unwrap_or(90_000) as u64 + 20_000),
         GattCmd::Read { .. } | GattCmd::Write { .. } => base.max(110_000),
         GattCmd::Enum => base.max(30_000),
         // A pairing read during the profile can still take the PIN window.
@@ -4352,7 +4403,7 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
             let hid = ble_cached(&address).is_some_and(|d| ui::ble_prefers_passkey(&d));
             let mode = if *no_pair {
                 "off"
-            } else if *mitm || matches!(*io_cap, Some(0)) {
+            } else if pairing_auth_requested(*mitm, *io_cap, *passkey) {
                 "passkey"
             } else if *secure || io_cap.is_some() {
                 "justworks"
@@ -4376,8 +4427,8 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
                 mitm: mode == "passkey",
                 sc: if mode != "off" { true } else { *sc },
                 io_cap: match mode {
-                    "passkey" => Some((*io_cap).unwrap_or(0)),
-                    "justworks" => Some((*io_cap).unwrap_or(3)),
+                    "passkey" => Some(pairing_io_cap(*io_cap, *passkey, true)),
+                    "justworks" => Some(pairing_io_cap(*io_cap, *passkey, false)),
                     _ => *io_cap,
                 },
                 passkey: *passkey,
@@ -4400,8 +4451,11 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
                 if !json {
                     log_ble_connecting(&address, opts.addr_type);
                 }
-                let sp = ui::Spinner::start("connecting");
+                let mut sp = (!json).then(|| ui::Spinner::start("connecting"));
                 let result = dev.gatt_connect_tries(&address, opts, tries, |v| {
+                    if let Some(spinner) = sp.take() {
+                        spinner.stop();
+                    }
                     saw_pair.set(true);
                     if json {
                         let _ = writeln!(std::io::stdout(), "{v}");
@@ -4409,7 +4463,9 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
                         print_pair_event(v);
                     }
                 });
-                sp.stop();
+                if let Some(spinner) = sp.take() {
+                    spinner.stop();
+                }
                 result
             };
             let remember = |dev: &mut Device, used_type: u8| {
@@ -4428,7 +4484,7 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
                             "connected, but this firmware did not start pairing; flash the Nano to use --secure",
                         );
                     }
-                    print_ok(cli.json)
+                    report_gatt_connected(cli, dev, forced, opts.mitm)
                 }
                 Err(e)
                     if !resolved.type_known
@@ -4451,7 +4507,7 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
                                     "connected, but this firmware did not start pairing; flash the Nano to use --secure",
                                 );
                             }
-                            print_ok(cli.json)
+                            report_gatt_connected(cli, dev, forced, opts.mitm)
                         }
                         Err(_) => {
                             if !cli.json {
@@ -4465,6 +4521,42 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
                 }
                 Err(e) => Err(e.into()),
             }
+        }
+        GattCmd::Status => {
+            let link = dev.gatt_link()?;
+            print_gatt_link(cli, &link)
+        }
+        GattCmd::Pair {
+            mitm,
+            sc,
+            io_cap,
+            passkey,
+            pair_timeout_ms,
+        } => {
+            let opts = infishark::GattPairOpts {
+                bond: true,
+                mitm: pairing_auth_requested(*mitm, *io_cap, *passkey),
+                sc: *sc,
+                io_cap: Some(pairing_io_cap(
+                    *io_cap,
+                    *passkey,
+                    pairing_auth_requested(*mitm, *io_cap, *passkey),
+                )),
+                passkey: *passkey,
+                timeout_ms: *pair_timeout_ms,
+            };
+            if !cli.json {
+                log::info("securing the current GATT connection...");
+            }
+            dev.gatt_pair_with(&opts, |v| watch_pair(cli, v)).map_err(|error| {
+                if !cli.json && matches!(&error, infishark::Error::Device { code: infishark::protocol::ERR_UNKNOWN_COMMAND, .. }) {
+                    anyhow::anyhow!("pairing on the current link requires updated Nano firmware; this device does not support `ble gatt pair`")
+                } else { error.into() }
+            })?;
+            *LAST_GATT.lock().unwrap() = Vec::new();
+            let link = dev.gatt_link()?;
+            verify_gatt_security(&link, true, opts.mitm)?;
+            print_gatt_link(cli, &link)
         }
         GattCmd::Enum => {
             let sp = ui::Spinner::start("discovering services");
@@ -4480,26 +4572,32 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
             }
         }
         GattCmd::Recon { seconds } => gatt_recon::run(cli, dev, *seconds),
-        GattCmd::Read { uuid } => {
+        GattCmd::Read { uuid, format } => {
             let sel = gatt_select(std::slice::from_ref(uuid), ui::GattOp::Read)?;
-            apply_gatt_read(cli, dev, &sel)
+            apply_gatt_read(cli, dev, &sel, format.unwrap_or_default())
         }
         GattCmd::Write {
             uuid,
             data,
+            format,
             no_response,
         } => {
             let sel = gatt_select(std::slice::from_ref(uuid), ui::GattOp::Write)?;
             let Some(t) = sel.targets.first() else {
                 bail!("not writable");
             };
-            let bytes = hex::decode(data)?;
+            let bytes = format.parse(data)?;
             dev.gatt_write_at_with(&t.uuid, t.handle, &bytes, !no_response, |v| {
                 watch_pair(cli, v)
-            })?;
+            })
+            .map_err(|error| gatt_access_error(cli, error))?;
             print_ok(cli.json)
         }
-        GattCmd::Subscribe { uuids, indicate } => {
+        GattCmd::Subscribe {
+            uuids,
+            indicate,
+            format,
+        } => {
             let sel = gatt_select(
                 uuids,
                 ui::GattOp::Subscribe {
@@ -4507,7 +4605,16 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
                 },
             )?;
             apply_gatt_subscribe(cli, dev, &sel)?;
-            stream_ndjson(|| dev.next_notification().map_err(Into::into))
+            let mut watch = gatt_watch::GattWatch::new();
+            stream_gatt_notifications(
+                &mut std::io::stdout(),
+                || {
+                    signals::ensure_running()?;
+                    watch.poll(dev).map_err(Into::into)
+                },
+                *format,
+                cli.json,
+            )
         }
         GattCmd::Unsubscribe { uuid } => {
             let sel = gatt_select(std::slice::from_ref(uuid), ui::GattOp::Unsubscribe)?;
@@ -4881,10 +4988,174 @@ mod qol_tests {
     }
 }
 
+
+#[cfg(test)]
+mod gatt_write_tests {
+    use super::*;
+
+    fn write_bytes(args: &[&str]) -> Result<Vec<u8>> {
+        let cli = Cli::try_parse_from(std::iter::once("infishark").chain(args.iter().copied()))?;
+        let Some(Command::Ble {
+            action:
+                BleCmd::Gatt {
+                    action: GattCmd::Write { data, format, .. },
+                },
+            ..
+        }) = cli.command
+        else {
+            panic!("expected GATT write");
+        };
+        format.parse(&data)
+    }
+
+    #[test]
+    fn ascii_write_preserves_exact_text_bytes() {
+        for text in [
+            "help",
+            "status",
+            "  status \t ",
+            r"help\n",
+            "4142",
+            "\"help\"",
+            "",
+        ] {
+            assert_eq!(
+                write_bytes(&["ble", "gatt", "write", "5", text, "--format", "ascii"]).unwrap(),
+                text.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn ascii_write_preserves_shell_quoted_spaces_and_backslashes() {
+        for (line, expected) in [
+            (r#"ble gatt write 5 "set mode" --format ascii"#, "set mode"),
+            (r#"ble gatt write 5 'help\n' --format ascii"#, r"help\n"),
+        ] {
+            let args = shlex::split(line).unwrap();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(write_bytes(&args).unwrap(), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn write_keeps_hex_default_and_existing_separator_support() {
+        assert_eq!(
+            write_bytes(&["ble", "gatt", "write", "5", "4142"]).unwrap(),
+            b"AB"
+        );
+        assert_eq!(
+            write_bytes(&[
+                "ble",
+                "gatt",
+                "write",
+                "5",
+                " 68:65-6c70 ",
+                "--format",
+                "hex",
+                "--no-response",
+            ])
+            .unwrap(),
+            b"help"
+        );
+        for text in ["help", "status", "ABC"] {
+            let error = write_bytes(&["ble", "gatt", "write", "5", text]).unwrap_err();
+            assert!(error.to_string().contains("hex"));
+            assert!(error.to_string().contains("--format ascii"));
+        }
+    }
+
+    #[test]
+    fn write_rejects_non_ascii_and_display_only_formats() {
+        for text in ["caf\u{e9}", "\u{1f988}", "help\u{2003}"] {
+            let error =
+                write_bytes(&["ble", "gatt", "write", "5", text, "--format", "ascii"]).unwrap_err();
+            assert!(error.to_string().contains("non-ASCII"));
+        }
+        for format in ["auto", "hex-spaced", "bits"] {
+            assert!(
+                Cli::try_parse_from([
+                    "infishark",
+                    "ble",
+                    "gatt",
+                    "write",
+                    "5",
+                    "4142",
+                    "--format",
+                    format,
+                ])
+                .is_err()
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod gatt_format_tests {
     use super::*;
 
+
+
+    #[test]
+    fn format_flags_parse_for_reads_and_subscriptions_without_changing_defaults() {
+        for action in ["read", "subscribe"] {
+            for (name, expected) in [
+                ("hex", ValueFormat::Hex),
+                ("hex-spaced", ValueFormat::HexSpaced),
+                ("ascii", ValueFormat::Ascii),
+                ("bits", ValueFormat::Bits),
+                ("auto", ValueFormat::Auto),
+            ] {
+                let cli = Cli::try_parse_from([
+                    "infishark",
+                    "ble",
+                    "gatt",
+                    action,
+                    "6",
+                    "--format",
+                    name,
+                ])
+                .unwrap();
+                let Some(Command::Ble {
+                    action: BleCmd::Gatt { action },
+                    ..
+                }) = cli.command
+                else {
+                    panic!("expected GATT command");
+                };
+                let format = match action {
+                    GattCmd::Read { format, .. } | GattCmd::Subscribe { format, .. } => format,
+                    _ => panic!("expected read or subscribe"),
+                };
+                assert_eq!(format, Some(expected));
+            }
+            let cli = Cli::try_parse_from(["infishark", "ble", "gatt", action, "all"]).unwrap();
+            assert!(matches!(
+                cli.command,
+                Some(Command::Ble {
+                    action: BleCmd::Gatt {
+                        action: GattCmd::Read { format: None, .. }
+                            | GattCmd::Subscribe { format: None, .. }
+                    },
+                    ..
+                })
+            ));
+            assert!(
+                Cli::try_parse_from([
+                    "infishark",
+                    "ble",
+                    "gatt",
+                    action,
+                    "6",
+                    "--format",
+                    "binary"
+                ])
+                .is_err()
+            );
+            let help = Cli::try_parse_from(["infishark", "ble", "gatt", action, "-h"]).unwrap_err();
+            assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        }
+    }
 
     #[test]
     fn foreground_subscription_survives_quiet_polls_and_prints_the_next_value() {
@@ -4998,6 +5269,76 @@ mod gatt_format_tests {
 mod pairing_ux_tests {
     use super::*;
 
+
+
+    #[test]
+    fn status_and_pair_parse_with_separate_pairing_deadline() {
+        let cli = Cli::try_parse_from(["infishark", "ble", "gatt", "status"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Ble {
+                action: BleCmd::Gatt {
+                    action: GattCmd::Status
+                },
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from([
+            "infishark",
+            "--timeout-ms",
+            "1000",
+            "ble",
+            "gatt",
+            "pair",
+            "--mitm",
+            "--sc",
+            "--passkey",
+            "000042",
+            "--pair-timeout-ms",
+            "5000",
+        ])
+        .unwrap();
+        assert_eq!(cli.timeout_ms, 1000);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Ble {
+                action: BleCmd::Gatt {
+                    action: GattCmd::Pair {
+                        mitm: true,
+                        sc: true,
+                        passkey: Some(42),
+                        pair_timeout_ms: Some(5000),
+                        ..
+                    }
+                },
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["infishark", "ble", "gatt", "pair", "0"]).is_err());
+        for flag in ["--secure", "--mitm", "--sc"] {
+            assert!(
+                Cli::try_parse_from([
+                    "infishark",
+                    "ble",
+                    "gatt",
+                    "connect",
+                    "0",
+                    "--no-pair",
+                    flag
+                ])
+                .is_err()
+            );
+        }
+        for (flag, invalid) in [
+            ("--io-cap", "5"),
+            ("--passkey", "1000000"),
+            ("--pair-timeout-ms", "0"),
+        ] {
+            assert!(
+                Cli::try_parse_from(["infishark", "ble", "gatt", "pair", flag, invalid]).is_err()
+            );
+        }
+    }
 
     #[test]
     fn pin_input_and_display_have_distinct_defaults() {

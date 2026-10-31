@@ -438,7 +438,7 @@ impl Shell {
             }
         }
         match action {
-            GattCmd::Subscribe { uuids, indicate } => self.start_listen(cli, uuids, *indicate),
+            GattCmd::Subscribe { uuids, indicate, .. } => self.start_listen(cli, uuids, *indicate),
             GattCmd::Disconnect if self.listen.is_some() => {
                 let r = self.run_gatt(cli, db, action);
                 self.stop_listen();
@@ -458,7 +458,7 @@ impl Shell {
         let fresh = self.listen.is_none();
         self.ensure_listen(cli)?;
         let subscribed = self.run_on_dev(cli.timeout_ms.max(12_000), |dev| {
-            crate::apply_gatt_subscribe(cli, dev, &sel)
+            crate::apply_gatt_subscribe(cli, dev, &sel).map(|_| ())
         });
         match subscribed {
             Ok(()) => {
