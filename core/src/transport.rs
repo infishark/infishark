@@ -40,6 +40,7 @@ const MAX_BUFFERED_EVENTS: usize = 1024;
 
 pub struct Transport<S> {
     stream: S,
+    flush_writes: bool,
     demux: Demuxer,
     seq: u16,
     events: Vec<Frame>,
@@ -49,9 +50,23 @@ pub struct Transport<S> {
 }
 
 impl<S: Read + Write> Transport<S> {
+
+    /// Serial writes already go straight to the driver. Its flush may call
+    /// tcdrain/FlushFileBuffers, which can block outside the read/write timeout
+    /// when a USB endpoint is occupied or no longer consuming data.
+    pub(crate) fn new_unbuffered(stream: S) -> Self {
+        Self {
+            flush_writes: false,
+            ..Self::new(stream)
+        }
+    }
+
+    /// Construct a transport that flushes its writer after each command, so
+    /// buffered streams deliver the command before waiting for a response.
     pub fn new(stream: S) -> Self {
         Self {
             stream,
+            flush_writes: true,
             demux: Demuxer::new(),
             seq: 0,
             events: Vec::new(),
@@ -152,6 +167,17 @@ impl<S: Read + Write> Transport<S> {
         s
     }
 
+
+    fn send_command(&mut self, opcode: u16, args: &[u8]) -> Result<u16> {
+        let seq = self.next_seq();
+        self.stream
+            .write_all(&frame::encode_command(seq, opcode, args))?;
+        if self.flush_writes {
+            self.stream.flush()?;
+        }
+        Ok(seq)
+    }
+
     /// Return the next inbound control frame, reading + demuxing as needed.
     /// Frames are queued, so a read that yields several (e.g. a response plus a
     /// trailing frame) loses none.
@@ -189,10 +215,7 @@ impl<S: Read + Write> Transport<S> {
     /// Send a command (opcode + raw arg bytes) and return the correlated,
     /// reassembled response.
     pub fn transact(&mut self, opcode: u16, args: &[u8]) -> Result<Response> {
-        let seq = self.next_seq();
-        let frame = frame::encode_command(seq, opcode, args);
-        self.stream.write_all(&frame)?;
-        self.stream.flush()?;
+        let seq = self.send_command(opcode, args)?;
 
         let mut acc: Vec<u8> = Vec::new();
         let mut cmd = opcode;
@@ -282,10 +305,7 @@ impl<S: Read + Write> Transport<S> {
         opcode: u16,
         args: &[u8],
     ) -> Result<(ResponseHeader, Vec<u8>)> {
-        let seq = self.next_seq();
-        let frame = frame::encode_command(seq, opcode, args);
-        self.stream.write_all(&frame)?;
-        self.stream.flush()?;
+        let seq = self.send_command(opcode, args)?;
         loop {
             let f = self.next_inbound()?;
             if (f.typ == PKT_RESPONSE || f.typ == PKT_ERROR) && f.seq == seq {
@@ -310,12 +330,16 @@ mod tests {
     struct MockStream {
         written: Vec<u8>,
         to_read: Cursor<Vec<u8>>,
+        flushes: usize,
+        fail_flush: bool,
     }
     impl MockStream {
         fn new(to_read: Vec<u8>) -> Self {
             Self {
                 written: Vec::new(),
                 to_read: Cursor::new(to_read),
+                flushes: 0,
+                fail_flush: false,
             }
         }
     }
@@ -330,6 +354,13 @@ mod tests {
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            if self.fail_flush {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "serial drain stalled",
+                ));
+            }
             Ok(())
         }
     }
@@ -343,6 +374,39 @@ mod tests {
         frame::encode(PKT_RESPONSE, seq, &payload)
     }
 
+
+    #[test]
+    fn unbuffered_serial_commands_do_not_drain_before_waiting_for_response() {
+        for method in 0..3 {
+            let wire = resp(
+                0,
+                CMD_DEVICE_INFO,
+                ERR_OK,
+                RESP_JSON,
+                b"{\"serial\":\"test\"}",
+            );
+            let mut stream = MockStream::new(wire);
+            stream.fail_flush = true;
+            let mut transport = Transport::new_unbuffered(stream);
+            let body = match method {
+                0 => transport.transact(CMD_DEVICE_INFO, b"").unwrap().body,
+                1 => {
+                    transport
+                        .transact_with_events(CMD_DEVICE_INFO, b"", |_, _| {})
+                        .unwrap()
+                        .body
+                }
+                _ => transport.transact_chunk(CMD_DEVICE_INFO, b"").unwrap().1,
+            };
+            assert_eq!(body, b"{\"serial\":\"test\"}");
+            assert_eq!(transport.stream.flushes, 0);
+            assert_eq!(
+                transport.stream.written,
+                frame::encode_command(0, CMD_DEVICE_INFO, b"")
+            );
+        }
+    }
+
     #[test]
     fn transact_returns_single_frame_json_and_sends_the_command() {
         let wire = resp(0, CMD_DEVICE_INFO, ERR_OK, RESP_JSON, b"{\"a\":1}");
@@ -351,6 +415,7 @@ mod tests {
         assert_eq!(r.cmd, CMD_DEVICE_INFO);
         assert!(r.is_ok());
         assert_eq!(r.json(), "{\"a\":1}");
+        assert_eq!(t.stream.flushes, 1);
         // The command we sent is exactly encode_command(seq=0, DEVICE_INFO, "").
         assert_eq!(
             t.stream.written,
