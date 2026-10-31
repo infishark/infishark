@@ -1,0 +1,30 @@
+name: Host SDK CI
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: linux-amd64
+    container: rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: builtin:checkout
+      - run: apt-get update && apt-get install -y --no-install-recommends libudev-dev pkg-config
+      - name: Test SDK and build CLI
+        run: |
+          cargo test --workspace --locked
+          cargo build --locked --release -p infishark-cli
+      - name: Smoke-test CLI without hardware
+        run: |
+          target/release/infishark --version
+          target/release/infishark ctf --help
+          target/release/infishark ctf account --help
+          target/release/infishark ctf start --help
+          target/release/infishark ctf load --help
+          target/release/infishark ctf submit --help
