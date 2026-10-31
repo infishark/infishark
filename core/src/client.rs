@@ -786,15 +786,17 @@ impl Device {
         let mut last = Error::msg("gatt connect failed");
         let n = tries.max(1);
         for attempt in 0..n {
-            let resp = self.transport.transact_with_events(
+            let resp = self.transport.transact_with_selective_events(
                 protocol::CMD_BLE_GATT_CONNECT,
                 args.as_bytes(),
                 |id, payload| {
-                    if id == protocol::EVT_BLE_PAIR {
-                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) {
-                            on_event(&v);
-                        }
+                    if id != protocol::EVT_BLE_PAIR {
+                        return false;
                     }
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) {
+                        on_event(&v);
+                    }
+                    true
                 },
             );
             let err = match resp {
@@ -1035,7 +1037,7 @@ impl Device {
         Ok(())
     }
 
-    /// JSON command that prints [`protocol::EVT_BLE_PAIR`] while it runs.
+    /// JSON command that delivers pairing progress while retaining other events.
     fn command_watching(
         &mut self,
         opcode: u16,
@@ -1045,12 +1047,14 @@ impl Device {
         let args = spec.to_string();
         let resp =
             self.transport
-                .transact_with_events(opcode, args.as_bytes(), |id, payload| {
-                    if id == protocol::EVT_BLE_PAIR {
-                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) {
-                            on_event(&v);
-                        }
+                .transact_with_selective_events(opcode, args.as_bytes(), |id, payload| {
+                    if id != protocol::EVT_BLE_PAIR {
+                        return false;
                     }
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) {
+                        on_event(&v);
+                    }
+                    true
                 })?;
         check(&resp)?;
         if resp.body.is_empty() {
@@ -1297,3 +1301,70 @@ mod connect_retry_tests {
         assert!(gatt_connect_retryable(&missed));
     }
 }
+
+#[cfg(all(test, unix))]
+mod notification_during_command_tests {
+    use super::*;
+    use crate::frame;
+    use std::io::Write;
+
+    fn event(id: u16, flags: u8, body: &[u8]) -> Vec<u8> {
+        let mut payload = id.to_le_bytes().to_vec();
+        payload.push(flags);
+        payload.extend_from_slice(body);
+        frame::encode(protocol::PKT_EVENT, 0, &payload)
+    }
+
+    #[test]
+    fn write_preserves_notifications_before_ack_and_delivers_pairing_progress() {
+        let notification = br#"{"char":"2a19","handle":12,"is_notify":true,"hex":"4f4b"}"#;
+        for split in [None, Some(notification.len() / 2)] {
+            let (mut peer, mut port) = serialport::TTYPort::pair().unwrap();
+            port.set_timeout(Duration::from_millis(20)).unwrap();
+            let mut dev = Device {
+                transport: Transport::new_unbuffered(Box::new(port) as Box<dyn SerialPort>),
+                port: "test".into(),
+            };
+            let mut wire = if let Some(split) = split {
+                event(
+                    protocol::EVT_BLE_NOTIFY,
+                    protocol::RESP_MORE,
+                    &notification[..split],
+                )
+            } else {
+                event(protocol::EVT_BLE_NOTIFY, protocol::RESP_JSON, notification)
+            };
+            wire.extend(event(
+                protocol::EVT_BLE_PAIR,
+                protocol::RESP_JSON,
+                br#"{"step":"pair"}"#,
+            ));
+            let mut ack = protocol::CMD_BLE_GATT_WRITE.to_le_bytes().to_vec();
+            ack.extend([protocol::ERR_OK, 0]);
+            wire.extend(frame::encode(protocol::PKT_RESPONSE, 0, &ack));
+            if let Some(split) = split {
+                wire.extend(event(
+                    protocol::EVT_BLE_NOTIFY,
+                    protocol::RESP_JSON,
+                    &notification[split..],
+                ));
+            }
+            peer.write_all(&wire).unwrap();
+
+            let mut pairing = Vec::new();
+            dev.gatt_write_at_with("2a19", Some(12), b"help", true, |progress| {
+                pairing.push(progress.clone());
+            })
+            .unwrap();
+            assert_eq!(pairing, vec![serde_json::json!({"step":"pair"})]);
+            let note = dev
+                .poll_notification()
+                .unwrap()
+                .expect("a notification that arrived before the write ACK must remain available");
+            assert_eq!(note.characteristic, "2a19");
+            assert_eq!(note.handle, 12);
+            assert_eq!(note.hex, "4f4b");
+        }
+    }
+}
+

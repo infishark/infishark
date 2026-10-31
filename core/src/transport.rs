@@ -259,10 +259,23 @@ impl<S: Read + Write> Transport<S> {
         args: &[u8],
         mut on_event: impl FnMut(u16, &[u8]),
     ) -> Result<Response> {
-        let seq = self.next_seq();
-        let frame = frame::encode_command(seq, opcode, args);
-        self.stream.write_all(&frame)?;
-        self.stream.flush()?;
+        self.transact_with_selective_events(opcode, args, |id, payload| {
+            on_event(id, payload);
+            true
+        })
+    }
+
+
+    /// Deliver events while waiting for a response. The callback returns true
+    /// for consumed frames; false retains the original frame for `next_event`,
+    /// including its chunk flags for later reassembly.
+    pub(crate) fn transact_with_selective_events(
+        &mut self,
+        opcode: u16,
+        args: &[u8],
+        mut on_event: impl FnMut(u16, &[u8]) -> bool,
+    ) -> Result<Response> {
+        let seq = self.send_command(opcode, args)?;
 
         let mut acc: Vec<u8> = Vec::new();
         let mut cmd = opcode;
@@ -292,7 +305,9 @@ impl<S: Read + Write> Transport<S> {
                 }
             } else if f.typ == PKT_EVENT && f.payload.len() >= 3 {
                 let id = u16::from_le_bytes([f.payload[0], f.payload[1]]);
-                on_event(id, &f.payload[3..]);
+                if !on_event(id, &f.payload[3..]) {
+                    self.buffer_event(f)?;
+                }
             } else {
                 self.buffer_event(f)?;
             }
@@ -519,6 +534,33 @@ mod tests {
         payload.push(flags);
         payload.extend_from_slice(body);
         frame::encode(PKT_EVENT, 0, &payload)
+    }
+
+
+    #[test]
+    fn selective_event_watch_preserves_unconsumed_chunks_before_ack() {
+        use crate::protocol::{CMD_BLE_GATT_WRITE, EVT_BLE_NOTIFY, EVT_BLE_PAIR};
+
+        let mut wire = event(EVT_BLE_NOTIFY, RESP_MORE, b"{");
+        wire.extend(event(EVT_BLE_PAIR, RESP_JSON, b"pairing"));
+        wire.extend(event(EVT_BLE_NOTIFY, RESP_JSON, b"}"));
+        wire.extend(resp(0, CMD_BLE_GATT_WRITE, ERR_OK, 0, b""));
+        let mut transport = Transport::new(MockStream::new(wire));
+        let mut pairing = Vec::new();
+        transport
+            .transact_with_selective_events(CMD_BLE_GATT_WRITE, b"", |id, body| {
+                if id != EVT_BLE_PAIR {
+                    return false;
+                }
+                pairing.push(body.to_vec());
+                true
+            })
+            .unwrap();
+        assert_eq!(pairing, vec![b"pairing".to_vec()]);
+        assert_eq!(
+            transport.next_event().unwrap(),
+            (EVT_BLE_NOTIFY, b"{}".to_vec())
+        );
     }
 
     #[test]
