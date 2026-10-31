@@ -39,7 +39,7 @@ fn main() -> infishark::Result<()> {
 Add it to your project:
 
 ```sh
-cargo add infishark --git https://github.com/infishark/infishark
+cargo add infishark --git https://git.infishark.com/infishark/infishark
 ```
 
 Runnable examples live in `core/examples/`.

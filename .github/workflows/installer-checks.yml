@@ -28,7 +28,7 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - name: Check PowerShell 5.1 and 7 syntax and release resolution
+      - name: Check PowerShell 5.1 and 7 syntax and API release resolution
         shell: powershell
         env:
           VERIFY_INSTALLER_CDN: ${{ inputs.verify_cdn && '1' || '0' }}
@@ -47,22 +47,30 @@ jobs:
             . ([scriptblock]::Create($definition[0].Extent.Text))
           }
           $repo = 'infishark/infishark'
-          $uri = [uri]'https://github.com/infishark/infishark/releases/tag/v0.3.2'
-          function Invoke-WebRequest { $script:mockResponse }
-          $script:mockResponse = [pscustomobject]@{ BaseResponse = [pscustomobject]@{ ResponseUri = $uri } }
-          if ((Resolve-ReleaseTag) -ne 'v0.3.2') { throw 'PowerShell 5.1 response shape failed' }
-          $script:mockResponse = [pscustomobject]@{ BaseResponse = [pscustomobject]@{ RequestMessage = [pscustomobject]@{ RequestUri = $uri } } }
-          if ((Resolve-ReleaseTag) -ne 'v0.3.2') { throw 'PowerShell 7 response shape failed' }
-          $script:mockResponse = [pscustomobject]@{ BaseResponse = [pscustomobject]@{ ResponseUri = [uri]'https://unexpected.invalid/tag/v0.3.2' } }
-          $rejected = $false
-          try { Resolve-ReleaseTag | Out-Null } catch { $rejected = $_.Exception.Message -match 'unexpected URL' }
-          if (-not $rejected) { throw 'Unexpected redirect was accepted' }
-          function Invoke-WebRequest { throw 'synthetic lookup failure' }
+          $script:expectedApi = 'https://git.infishark.com/api/v1/repos/infishark/infishark/releases/latest'
+          function Invoke-RestMethod {
+            param([string]$Uri, [int]$TimeoutSec)
+            if ($Uri -ne $script:expectedApi -or $TimeoutSec -ne 30) {
+              throw 'Unexpected release API request'
+            }
+            $script:mockRelease
+          }
+          foreach ($tag in @('v0.3.2', 'v1.2.3-beta.1+build_42')) {
+            $script:mockRelease = [pscustomobject]@{ tag_name = $tag }
+            if ((Resolve-ReleaseTag) -ne $tag) { throw 'Release API tag was not preserved' }
+          }
+          foreach ($tag in @('', 'v', '0.3.2', 'v../0.3.2', 'v0.3.2/extra', 'v0.3.2?x=1', 'v0.3.2 with spaces', $null)) {
+            $script:mockRelease = [pscustomobject]@{ tag_name = $tag }
+            $rejected = $false
+            try { Resolve-ReleaseTag | Out-Null } catch { $rejected = $_.Exception.Message -match 'invalid tag' }
+            if (-not $rejected) { throw 'Invalid release API tag was accepted' }
+          }
+          function Invoke-RestMethod { throw 'synthetic lookup failure' }
           $rejected = $false
           try { Resolve-ReleaseTag | Out-Null } catch { $rejected = $_.Exception.Message -match 'Could not determine the latest release' }
           if (-not $rejected) { throw 'Lookup failure did not stop resolution' }
-          Remove-Item Function:Invoke-WebRequest
-          if ((Resolve-ReleaseTag) -notmatch '^v[0-9][0-9A-Za-z._+-]*$') { throw 'Actual latest release lookup failed' }
+          Remove-Item Function:Invoke-RestMethod
+          if ((Resolve-ReleaseTag) -notmatch '^v[0-9][0-9A-Za-z._+-]*$') { throw 'Actual latest release API lookup failed' }
           if ($env:VERIFY_INSTALLER_CDN -eq '1') {
             $transportUrl = $env:INSTALLER_TEST_URL
             $download = Join-Path $env:RUNNER_TEMP ('infishark-cdn-' + $PSVersionTable.PSVersion.Major + '.ps1')
@@ -79,7 +87,7 @@ jobs:
             if ($actualHash -ne $expectedHash) { throw 'Canonical CDN bytes differ from reviewed installer' }
             Write-Output ('TRANSPORT_URL=' + $transportUrl + '; CDN_SHA256=' + $actualHash + '; MATCHES_REVIEWED=' + ($actualHash -eq $expectedHash))
           }
-          Write-Output ('PASS: syntax, strict response shapes, rejection guards and actual HEAD on PowerShell ' + $PSVersionTable.PSVersion)
+          Write-Output ('PASS: syntax, API tag validation, rejection guards and actual API on PowerShell ' + $PSVersionTable.PSVersion)
           '@
           $testPath = Join-Path $env:RUNNER_TEMP 'infishark-installer-resolver-check.ps1'
           Set-Content -LiteralPath $testPath -Value $check

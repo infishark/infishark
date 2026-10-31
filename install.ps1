@@ -1,9 +1,9 @@
 # infishark CLI installer for Windows.
 #
-# Prefers a prebuilt infishark.exe from GitHub Releases; otherwise builds from
+# Prefers a prebuilt infishark.exe from Gitea Releases; otherwise builds from
 # source with the local Rust + MSVC toolchain. Install root: %USERPROFILE%\.infishark\bin
 #
-# irm https://raw.githubusercontent.com/infishark/infishark/main/install.ps1 | iex
+# irm https://cdn.infishark.com/install.ps1 | iex
 
 $ErrorActionPreference = 'Stop'
 
@@ -18,29 +18,11 @@ function Fail([string]$m) { throw $m }
 
 function Resolve-ReleaseTag {
     try {
-        $response = Invoke-WebRequest -Uri "https://github.com/$repo/releases/latest" -Method Head -UseBasicParsing -TimeoutSec 30
+        $release = Invoke-RestMethod -Uri "https://git.infishark.com/api/v1/repos/$repo/releases/latest" -TimeoutSec 30
     } catch {
         Fail "Could not determine the latest release. Check your connection and re-run."
     }
-    $releaseUri = $null
-    $baseProperty = $response.PSObject.Properties['BaseResponse']
-    if ($baseProperty -and $baseProperty.Value) {
-        $uriProperty = $baseProperty.Value.PSObject.Properties['ResponseUri']
-        if ($uriProperty) {
-            $releaseUri = $uriProperty.Value
-        } else {
-            $requestProperty = $baseProperty.Value.PSObject.Properties['RequestMessage']
-            if ($requestProperty -and $requestProperty.Value) {
-                $requestUriProperty = $requestProperty.Value.PSObject.Properties['RequestUri']
-                if ($requestUriProperty) { $releaseUri = $requestUriProperty.Value }
-            }
-        }
-    }
-    $prefix = "https://github.com/$repo/releases/tag/"
-    if ($releaseUri -isnot [uri] -or -not $releaseUri.AbsoluteUri.StartsWith($prefix, [StringComparison]::Ordinal)) {
-        Fail "Latest release lookup returned an unexpected URL."
-    }
-    $tag = $releaseUri.AbsoluteUri.Substring($prefix.Length)
+    $tag = $release.tag_name
     if ($tag -notmatch '^v[0-9][0-9A-Za-z._+-]*$') {
         Fail "Latest release lookup returned an invalid tag."
     }
@@ -60,7 +42,7 @@ $releaseTag = Resolve-ReleaseTag
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 
 $installed = $false
-$url = "https://github.com/$repo/releases/download/$releaseTag/infishark-$target.zip"
+$url = "https://git.infishark.com/$repo/releases/download/$releaseTag/infishark-$target.zip"
 
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) (
     'infishark-install-' + [guid]::NewGuid().ToString('n'))
@@ -71,6 +53,14 @@ try {
     Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
     if (-not (Test-Path -LiteralPath $zip) -or (Get-Item -LiteralPath $zip).Length -le 0) {
         Fail "download empty or missing"
+    }
+    $checksums = (Invoke-WebRequest -Uri "https://git.infishark.com/$repo/releases/download/$releaseTag/SHA256SUMS" -UseBasicParsing).Content
+    $assetName = "infishark-$target.zip"
+    $matching = @($checksums -split "`n" | Where-Object { $_ -match ('^[a-f0-9]{64}  ' + [regex]::Escape($assetName) + '\s*$') })
+    if ($matching.Count -ne 1) { Fail "Release checksum missing or ambiguous." }
+    $expected = ($matching[0] -split '\s+')[0]
+    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) {
+        Fail "Release checksum mismatch."
     }
     Expand-Archive -Path $zip -DestinationPath $tmpDir -Force
     $found = Get-ChildItem -Path $tmpDir -Filter 'infishark.exe' -Recurse -File |
@@ -105,7 +95,7 @@ the "Desktop development with C++" workload (MSVC + Windows SDK), then re-run.
 
     Say "Building infishark $releaseTag from source (needs MSVC; Smart App Control may block unsigned cargo build scripts)"
     $cargoRoot = Split-Path $dest -Parent
-    & cargo install --git "https://github.com/$repo" --tag $releaseTag --locked --force infishark-cli --root $cargoRoot
+    & cargo install --git "https://git.infishark.com/$repo" --tag $releaseTag --locked --force infishark-cli --root $cargoRoot
     if ($LASTEXITCODE -ne 0) {
         Fail @"
 cargo install failed (exit $LASTEXITCODE).

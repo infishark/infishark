@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 
-# infishark CLI installer for Linux and macOS. Prefers a prebuilt version from GitHub Releases. Otherwise, builds from source with the local Rust toolchain.
+# infishark CLI installer for Linux and macOS. Prefers a prebuilt version from Gitea Releases. Otherwise, builds from source with the local Rust toolchain.
 #
 # curl -fsSL https://cdn.infishark.com/install.sh | sh
 
@@ -16,14 +16,9 @@ warn() { printf '\033[33mnote:\033[0m %s\n' "$1"; }
 die()  { printf '\033[31merror:\033[0m %s\n' "$1" >&2; exit 1; }
 
 resolve_release_tag() {
-    release_url="$(curl -fsSLI --max-time 30 -o /dev/null -w '%{url_effective}' \
-        "https://github.com/$REPO/releases/latest")" \
+    release_json="$(curl -fsS --max-time 30 "https://git.infishark.com/api/v1/repos/$REPO/releases/latest")" \
         || die "Could not determine the latest release. Check your connection and re-run."
-    case "$release_url" in
-        "https://github.com/$REPO/releases/tag/"*) ;;
-        *) die "Latest release lookup returned an unexpected URL." ;;
-    esac
-    release_tag="${release_url##*/}"
+    release_tag="$(printf '%s' "$release_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"}]*\)".*/\1/p')"
     case "$release_tag" in
         v[0-9]*) ;;
         *) die "Latest release lookup returned an invalid tag." ;;
@@ -116,11 +111,21 @@ mkdir -p "$DEST"
 
 installed=
 if [ -n "$target" ]; then
-    url="https://github.com/$REPO/releases/download/$RELEASE_TAG/$BIN-$target.tar.gz"
+    url="https://git.infishark.com/$REPO/releases/download/$RELEASE_TAG/$BIN-$target.tar.gz"
     tmp="$(mktemp -d)"
     # shellcheck disable=SC2064
     trap 'rm -rf "$tmp"' EXIT
     if curl -fsSL "$url" -o "$tmp/pkg.tar.gz"; then
+        curl -fsS "https://git.infishark.com/$REPO/releases/download/$RELEASE_TAG/SHA256SUMS" -o "$tmp/SHA256SUMS" \
+            || die "Release checksums unavailable."
+        expected="$(awk -v name="$BIN-$target.tar.gz" '$2 == name {print $1}' "$tmp/SHA256SUMS")"
+        [ ${#expected} -eq 64 ] || die "Release checksum missing or ambiguous."
+        if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$tmp/pkg.tar.gz" | awk '{print $1}')"
+        else
+            actual="$(shasum -a 256 "$tmp/pkg.tar.gz" | awk '{print $1}')"
+        fi
+        [ "$actual" = "$expected" ] || die "Release checksum mismatch."
         say "Installing prebuilt $BIN $RELEASE_TAG ($target)"
         tar -xzf "$tmp/pkg.tar.gz" -C "$tmp"
         if [ ! -f "$tmp/$BIN" ] || [ ! -s "$tmp/$BIN" ]; then
@@ -148,7 +153,7 @@ if [ -z "${installed:-}" ]; then
         else die "Install pkg-config + libudev-dev manually, then re-run."; fi
     fi
     say "Building $BIN $RELEASE_TAG from source"
-    cargo install --git "https://github.com/$REPO" --tag "$RELEASE_TAG" --locked --force infishark-cli --root "$(dirname "$DEST")"
+    cargo install --git "https://git.infishark.com/$REPO" --tag "$RELEASE_TAG" --locked --force infishark-cli --root "$(dirname "$DEST")"
     assert_bin "$OUT"
 fi
 

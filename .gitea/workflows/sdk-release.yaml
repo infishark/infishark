@@ -1,0 +1,58 @@
+name: Gitea five-platform SDK release candidate
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing SDK version tag
+        required: true
+      publish:
+        type: boolean
+        default: false
+jobs:
+  build:
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: x86_64-unknown-linux-gnu, label: sdk-linux-amd64}
+          - {target: aarch64-unknown-linux-gnu, label: sdk-linux-arm64}
+          - {target: x86_64-apple-darwin, label: sdk-macos-amd64}
+          - {target: aarch64-apple-darwin, label: sdk-macos-arm64}
+          - {target: x86_64-pc-windows-msvc, label: sdk-windows-amd64}
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      GITEA_BASE_URL: https://git.infishark.com
+      GITEA_REPOSITORY: ${{ gitea.repository }}
+      GITEA_TOKEN: ${{ gitea.token }}
+      GITEA_PACKAGE_TOKEN: ${{ secrets.GITEA_PACKAGE_TOKEN }}
+      CANDIDATE: ${{ inputs.tag }}-${{ gitea.run_id }}-${{ gitea.run_attempt }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Checkout and verify native target
+        shell: bash
+        run: |
+          export GITEA_REF="refs/tags/$RELEASE_TAG"
+          bash "$INFISHARK_MIGRATION_TOOLS/checkout.sh"
+          python3 "$INFISHARK_MIGRATION_TOOLS/build-sdk.py" build --tag "$RELEASE_TAG" --target "$TARGET" --candidate "$CANDIDATE"
+  publish:
+    needs: build
+    if: inputs.publish
+    runs-on: linux-amd64
+    container: python:3.14-bookworm
+    env:
+      GITEA_BASE_URL: https://git.infishark.com
+      GITEA_REPOSITORY: ${{ gitea.repository }}
+      GITEA_TOKEN: ${{ gitea.token }}
+      GITEA_PACKAGE_TOKEN: ${{ secrets.GITEA_PACKAGE_TOKEN }}
+      GITEA_RELEASE_TOKEN: ${{ secrets.GITEA_RELEASE_TOKEN }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      CANDIDATE: ${{ inputs.tag }}-${{ gitea.run_id }}-${{ gitea.run_attempt }}
+    steps:
+      - name: Collect and publish only the complete verified platform set
+        run: |
+          export GITEA_REF="refs/tags/$RELEASE_TAG"
+          bash /opt/infishark-migration/checkout.sh
+          python3 /opt/infishark-migration/build-sdk.py collect --candidate "$CANDIDATE" --tag "$RELEASE_TAG"
+          python3 /opt/infishark-migration/gitea_release.py publish --tag "$RELEASE_TAG" --assets artifacts --notes RELEASE_NOTES.md
