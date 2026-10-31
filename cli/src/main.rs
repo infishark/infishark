@@ -4070,29 +4070,30 @@ fn cmd_mitm(
     Ok(())
 }
 
-fn print_pair_event(v: &serde_json::Value) {
+
+fn pair_event_message(v: &serde_json::Value) -> Option<String> {
     let step = v.get("step").and_then(|x| x.as_str()).unwrap_or("");
     if step == "passkey" {
-        if let Some(pin) = v.get("pin").and_then(|x| x.as_u64()) {
-            let compare = v.get("compare").and_then(|x| x.as_bool()).unwrap_or(false);
-            if compare {
-                log::info(format!(
-                    "confirm this PIN (or type it on the keyboard): {pin:06}"
-                ));
+        return v.get("pin").and_then(|x| x.as_u64()).map(|pin| {
+            if v.get("compare").and_then(|x| x.as_bool()).unwrap_or(false) {
+                format!("Pairing PIN: {pin:06}; verify it matches the peer device's display")
             } else {
-                log::info(format!("type this PIN on the keyboard: {pin:06}"));
+                format!("Pairing PIN: {pin:06}; follow the peer device's pairing prompt")
             }
-        }
-        return;
+        });
     }
     let msg = match step {
-        "need" => "peer requires pairing",
-        "pair" => "waiting for pairing...",
-        "bonded" => "using stored bond (no PIN)",
+        "need" => "peer requested additional link security",
+        "pair" => "pairing in progress; waiting for the peer...",
+        "bonded" => "existing security state found; checking the link...",
         other => other,
     };
-    if !msg.is_empty() {
-        log::info(msg);
+    (!msg.is_empty()).then(|| msg.to_string())
+}
+
+fn print_pair_event(v: &serde_json::Value) {
+    if let Some(message) = pair_event_message(v) {
+        log::info(message);
     }
 }
 
@@ -4102,18 +4103,9 @@ fn print_mitm_event(v: &serde_json::Value) {
         let step = v.get("step").and_then(|x| x.as_str()).unwrap_or("?");
         let heap = v.get("heap").and_then(|x| x.as_u64());
         let heap_s = heap.map(|h| format!("  heap={h}")).unwrap_or_default();
-        if step == "passkey" {
-            if let Some(pin) = v.get("pin").and_then(|x| x.as_u64()) {
-                let compare = v.get("compare").and_then(|x| x.as_bool()).unwrap_or(false);
-                if compare {
-                    log::info(format!(
-                        "confirm this PIN (or type it on the keyboard): {pin:06}"
-                    ));
-                } else {
-                    log::info(format!("type this PIN on the keyboard: {pin:06}"));
-                }
-                return;
-            }
+        if matches!(step, "passkey" | "bonded" | "pair") {
+            print_pair_event(v);
+            return;
         }
         let msg = match step {
             "connect" => "connecting to peripheral...",
@@ -4121,8 +4113,6 @@ fn print_mitm_event(v: &serde_json::Value) {
             "snapshot" => "reading GATT table...",
             "gatts" => "building local GATT server...",
             "reconnect" => "reconnecting to peripheral...",
-            "bonded" => "using stored bond (no PIN)",
-            "pair" => "waiting for pairing (type the PIN on the keyboard)...",
             "advertise" => "advertising as the clone...",
             "ready" => "ready; waiting for a central",
             other => other,
@@ -4147,6 +4137,150 @@ fn print_mitm_event(v: &serde_json::Value) {
     } else {
         eprintln!("{dir:<6} {op}");
     }
+}
+
+
+fn pairing_auth_requested(mitm: bool, io_cap: Option<u8>, passkey: Option<u32>) -> bool {
+    mitm || passkey.is_some() || matches!(io_cap, Some(0 | 1 | 2 | 4))
+}
+
+
+fn pairing_io_cap(io_cap: Option<u8>, passkey: Option<u32>, mitm: bool) -> u8 {
+    io_cap.unwrap_or(if passkey.is_some() {
+        2
+    } else if mitm {
+        0
+    } else {
+        3
+    })
+}
+
+
+fn security_flag(link: &serde_json::Value, key: &str) -> &'static str {
+    match link.get(key).and_then(|v| v.as_bool()) {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    }
+}
+
+
+fn gatt_link_summary(link: &serde_json::Value) -> String {
+    let address = link
+        .get("addr")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown peer");
+    format!(
+        "connected to {}; encrypted={}, authenticated={}, bonded={}",
+        address.escape_debug(),
+        security_flag(link, "encrypted"),
+        security_flag(link, "authenticated"),
+        security_flag(link, "bonded"),
+    )
+}
+
+
+fn verify_gatt_security(
+    link: &serde_json::Value,
+    encrypted: bool,
+    authenticated: bool,
+) -> Result<()> {
+    if encrypted && link.get("encrypted").and_then(|v| v.as_bool()) != Some(true) {
+        bail!(
+            "connected, but encryption was not confirmed; run `ble gatt status` and `ble gatt pair`"
+        );
+    }
+    if authenticated {
+        match link.get("authenticated").and_then(|v| v.as_bool()) {
+            Some(true) => {}
+            Some(false) => bail!(
+                "connected and encrypted, but MITM authentication was not established; check the pairing method and peer bond"
+            ),
+            None => bail!(
+                "connected, but this firmware does not report authentication; update Nano firmware before relying on --mitm"
+            ),
+        }
+    }
+    Ok(())
+}
+
+
+fn print_gatt_link(cli: &Cli, link: &serde_json::Value) -> Result<()> {
+    if cli.json {
+        return print_value(link, true);
+    }
+    log::ok(gatt_link_summary(link));
+    if link.get("encrypted").and_then(|v| v.as_bool()) == Some(false) {
+        log::info(
+            "protected attributes may require `ble gatt pair`; requirements differ by characteristic",
+        );
+    } else if link.get("authenticated").and_then(|v| v.as_bool()) == Some(false) {
+        log::info(
+            "encrypted without MITM authentication; some attributes may require authenticated pairing",
+        );
+    }
+    Ok(())
+}
+
+
+fn report_gatt_connected(cli: &Cli, dev: &mut Device, required: bool, mitm: bool) -> Result<()> {
+    if cli.json && !required {
+        return print_ok(true);
+    }
+    match dev.gatt_link() {
+        Ok(link) => {
+            verify_gatt_security(&link, required, mitm)?;
+            if cli.json {
+                print_ok(true)
+            } else {
+                print_gatt_link(cli, &link)
+            }
+        }
+        Err(infishark::Error::Device {
+            code: infishark::protocol::ERR_UNKNOWN_COMMAND,
+            ..
+        }) => {
+            if required {
+                bail!(
+                    "connected, but firmware cannot report link security; update Nano firmware to verify pairing"
+                );
+            }
+            print_action(
+                serde_json::json!({"ok": true}),
+                "connected; firmware did not report link security",
+                cli.json,
+            )
+        }
+        Err(error) => {
+            Err(error).context("connection completed, but current link state could not be read")
+        }
+    }
+}
+
+
+fn gatt_access_error(cli: &Cli, error: infishark::Error) -> anyhow::Error {
+    if !cli.json {
+        if let infishark::Error::Device { message, .. } = &error {
+            if let Ok(detail) = serde_json::from_str::<serde_json::Value>(message) {
+                let hint = match detail.get("code").and_then(|v| v.as_u64()) {
+                    Some(261) => Some(
+                        "peer requires authenticated pairing; run `ble gatt pair --mitm` and check the peer's pairing method",
+                    ),
+                    Some(271) => Some(
+                        "peer requires encryption; run `ble gatt pair` on the current connection",
+                    ),
+                    Some(264) => {
+                        Some("peer denied authorization; pairing alone may not grant access")
+                    }
+                    _ => None,
+                };
+                if let Some(hint) = hint {
+                    return anyhow::anyhow!("{error}; {hint}");
+                }
+            }
+        }
+    }
+    error.into()
 }
 
 fn gatt_timeout(cli: &Cli, action: &GattCmd) -> u64 {
@@ -4856,6 +4990,80 @@ mod gatt_format_tests {
                 );
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod pairing_ux_tests {
+    use super::*;
+
+
+    #[test]
+    fn pin_input_and_display_have_distinct_defaults() {
+        assert_eq!(pairing_io_cap(None, Some(0), true), 2);
+        assert_eq!(pairing_io_cap(None, None, true), 0);
+        assert_eq!(pairing_io_cap(None, None, false), 3);
+        assert_eq!(pairing_io_cap(Some(0), Some(42), true), 0);
+        assert!(pairing_auth_requested(false, None, Some(0)));
+        assert!(pairing_auth_requested(false, Some(2), None));
+        assert!(!pairing_auth_requested(false, Some(3), None));
+    }
+
+    #[test]
+    fn encryption_or_a_stored_bond_does_not_prove_mitm_authentication() {
+        let weak = serde_json::json!({"addr":"peer", "encrypted":true, "bonded":true, "authenticated":false});
+        assert!(verify_gatt_security(&weak, true, true).is_err());
+        assert!(verify_gatt_security(&weak, true, false).is_ok());
+        let legacy = serde_json::json!({"addr":"peer", "encrypted":true, "bonded":true});
+        assert!(
+            verify_gatt_security(&legacy, true, true)
+                .unwrap_err()
+                .to_string()
+                .contains("does not report authentication")
+        );
+        assert!(gatt_link_summary(&legacy).contains("authenticated=unknown"));
+        let strong = serde_json::json!({"encrypted":true, "authenticated":true});
+        assert!(verify_gatt_security(&strong, true, true).is_ok());
+    }
+
+    #[test]
+    fn att_errors_distinguish_authentication_encryption_and_authorization() {
+        let cli = Cli::try_parse_from(["infishark", "ble", "gatt", "status"]).unwrap();
+        for (code, hint) in [
+            (261, "authenticated pairing"),
+            (271, "requires encryption"),
+            (264, "denied authorization"),
+        ] {
+            let error = infishark::Error::Device {
+                code: 8,
+                message: serde_json::json!({"error":"read failed", "code":code}).to_string(),
+            };
+            assert!(gatt_access_error(&cli, error).to_string().contains(hint));
+        }
+        let cli = Cli::try_parse_from(["infishark", "--json", "ble", "gatt", "status"]).unwrap();
+        let error = infishark::Error::Device {
+            code: 8,
+            message: "{\"code\":261}".into(),
+        };
+        let original = error.to_string();
+        assert_eq!(gatt_access_error(&cli, error).to_string(), original);
+    }
+
+    #[test]
+    fn pairing_prompts_describe_peer_actions_without_assuming_a_keyboard() {
+        for compare in [true, false] {
+            let message = pair_event_message(&serde_json::json!({
+                "step": "passkey", "pin": 42, "compare": compare,
+            }))
+            .unwrap();
+            assert!(!message.contains("keyboard"), "{message}");
+            assert!(message.contains("000042"));
+            assert!(message.contains("peer"));
+        }
+        let message = pair_event_message(&serde_json::json!({"step": "bonded"})).unwrap();
+        assert!(!message.contains("no PIN"), "{message}");
+        assert!(message.contains("checking"), "{message}");
     }
 }
 
