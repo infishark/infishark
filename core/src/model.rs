@@ -452,6 +452,59 @@ impl GattConnectOpts {
     }
 }
 
+/// Security requested on an already-connected GATT link.
+#[derive(Debug, Clone)]
+pub struct GattPairOpts {
+    /// Save pairing keys for later connections.
+    pub bond: bool,
+    /// Require an authenticated pairing method.
+    pub mitm: bool,
+    /// Request LE Secure Connections.
+    pub sc: bool,
+    /// Pairing IO capability (0..=4).
+    pub io_cap: Option<u8>,
+    /// Passkey to supply when the peer requests one (0..=999999).
+    pub passkey: Option<u32>,
+    /// Pairing deadline in milliseconds; must be positive when provided.
+    pub timeout_ms: Option<u32>,
+}
+
+impl Default for GattPairOpts {
+    fn default() -> Self {
+        Self {
+            bond: true,
+            mitm: false,
+            sc: true,
+            io_cap: None,
+            passkey: None,
+            timeout_ms: None,
+        }
+    }
+}
+
+impl GattPairOpts {
+    /// Validate and encode the pairing request before sending it to a device.
+    pub fn to_json(&self) -> crate::Result<serde_json::Value> {
+        if self.passkey.is_some_and(|pin| pin > 999999) {
+            bail!("passkey must be between 0 and 999999");
+        }
+        if self.io_cap.is_some_and(|cap| cap > 4) {
+            bail!("io_cap must be between 0 and 4");
+        }
+        if self.timeout_ms == Some(0) {
+            bail!("pairing timeout_ms must be greater than zero");
+        }
+        let mut m = serde_json::Map::new();
+        m.insert("bond".into(), self.bond.into());
+        m.insert("mitm".into(), self.mitm.into());
+        m.insert("sc".into(), self.sc.into());
+        insert_opt(&mut m, "io_cap", self.io_cap);
+        insert_opt(&mut m, "passkey", self.passkey);
+        insert_opt(&mut m, "timeout_ms", self.timeout_ms);
+        Ok(serde_json::Value::Object(m))
+    }
+}
+
 /// Host decision for one intercepted ATT PDU (`ble mitm --intercept`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MitmAction {
@@ -575,6 +628,61 @@ mod tests {
         assert_eq!(j["addr_type"], 1);
         assert_eq!(j["passkey"], 123456);
         assert!(j.get("bond").is_none()); // default -> omitted
+    }
+
+    #[test]
+    fn gatt_pair_defaults_request_bonding_and_secure_connections() {
+        assert_eq!(
+            GattPairOpts::default().to_json().unwrap(),
+            serde_json::json!({ "bond": true, "mitm": false, "sc": true })
+        );
+    }
+
+    #[test]
+    fn gatt_pair_options_preserve_explicit_false_and_boundary_values() {
+        let opts = GattPairOpts {
+            bond: false,
+            sc: false,
+            mitm: true,
+            io_cap: Some(4),
+            passkey: Some(0),
+            timeout_ms: Some(1),
+        };
+        assert_eq!(
+            opts.to_json().unwrap(),
+            serde_json::json!({
+                "bond": false, "sc": false, "mitm": true,
+                "io_cap": 4, "passkey": 0, "timeout_ms": 1,
+            })
+        );
+        assert!(
+            GattPairOpts {
+                passkey: Some(999999),
+                ..opts
+            }
+            .to_json()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn gatt_pair_options_reject_invalid_security_inputs() {
+        for opts in [
+            GattPairOpts {
+                passkey: Some(1000000),
+                ..Default::default()
+            },
+            GattPairOpts {
+                io_cap: Some(5),
+                ..Default::default()
+            },
+            GattPairOpts {
+                timeout_ms: Some(0),
+                ..Default::default()
+            },
+        ] {
+            assert!(opts.to_json().is_err());
+        }
     }
 
     #[test]

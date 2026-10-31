@@ -74,6 +74,7 @@ pub const CMD_BLE_MITM_ACTION: u16 = 0x022A;
 // Open GATT link. 0x0226-0x022A are MITM and bonds. Older firmware rejects
 // this.
 pub const CMD_BLE_GATT_LINK: u16 = 0x022B;
+pub const CMD_BLE_GATT_PAIR: u16 = 0x022C;
 // 0x03 IR
 pub const CMD_IR_RX: u16 = 0x0300;
 pub const CMD_IR_TX: u16 = 0x0310;
