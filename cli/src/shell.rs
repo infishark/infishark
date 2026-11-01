@@ -74,7 +74,8 @@ struct Listen {
     stop: Arc<AtomicBool>,
     // Pause listener reads while a command owns the port.
     pause: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<std::result::Result<(), String>>>,
+    views: Arc<Mutex<NotificationViews>>,
 }
 
 struct Unpause(Arc<AtomicBool>);
@@ -347,6 +348,7 @@ impl Shell {
         argv.extend(toks);
         match Cli::try_parse_from(argv) {
             Ok(mut cli) => {
+                apply_interactive_format(&mut cli);
                 if cli.port.is_none() {
                     cli.port = self.selected.clone();
                 }
@@ -434,22 +436,52 @@ impl Shell {
     fn gatt_cmd(&mut self, cli: &Cli, db: &DbOpts, action: &GattCmd) -> Result<()> {
         if let (Some(listen), Some(port)) = (&self.listen, cli.port.as_deref()) {
             if listen.port != port {
-                self.stop_listen();
+                self.stop_listen_for("switching devices");
             }
         }
         match action {
-            GattCmd::Subscribe { uuids, indicate, .. } => self.start_listen(cli, uuids, *indicate),
+            GattCmd::Connect { .. } if self.listen.is_some() => {
+                self.stop_listen_for("starting a new GATT connection");
+                crate::cmd_gatt(cli, db, action)
+            }
+            GattCmd::Subscribe {
+                uuids,
+                indicate,
+                format,
+            } => self.start_listen(cli, uuids, *indicate, format.unwrap_or_default()),
             GattCmd::Disconnect if self.listen.is_some() => {
                 let r = self.run_gatt(cli, db, action);
                 self.stop_listen();
                 r
             }
-            _ if self.listen.is_some() => self.run_gatt(cli, db, action),
+            _ if self.listen.is_some() => {
+                let result = self.run_gatt(cli, db, action);
+                if result.is_ok()
+                    && self
+                        .listen
+                        .as_ref()
+                        .unwrap()
+                        .views
+                        .lock()
+                        .unwrap()
+                        .0
+                        .is_empty()
+                {
+                    self.stop_listen();
+                }
+                result
+            }
             _ => crate::cmd_gatt(cli, db, action),
         }
     }
 
-    fn start_listen(&mut self, cli: &Cli, uuids: &[String], indicate: bool) -> Result<()> {
+    fn start_listen(
+        &mut self,
+        cli: &Cli,
+        uuids: &[String],
+        indicate: bool,
+        format: ValueFormat,
+    ) -> Result<()> {
         let sel = crate::gatt_subscribe_selection(uuids, indicate)?;
         if sel.targets.is_empty() {
             crate::report_selection_misses(cli, &sel);
@@ -457,15 +489,28 @@ impl Shell {
         }
         let fresh = self.listen.is_none();
         self.ensure_listen(cli)?;
+        let views = Arc::clone(&self.listen.as_ref().unwrap().views);
         let subscribed = self.run_on_dev(cli.timeout_ms.max(12_000), |dev| {
-            crate::apply_gatt_subscribe(cli, dev, &sel).map(|_| ())
+            let subscribed = crate::apply_gatt_subscribe(cli, dev, &sel)?;
+            let mut views = views
+                .lock()
+                .map_err(|_| anyhow!("notification views lock poisoned"))?;
+            for target in subscribed {
+                views.set(target, format, cli.json);
+            }
+            Ok(())
         });
         match subscribed {
             Ok(()) => {
                 if cli.json {
                     crate::print_ok(true)
                 } else {
-                    crate::log::info("listening");
+                    let preview = if format == ValueFormat::Auto {
+                        "; hex + readable text"
+                    } else {
+                        ""
+                    };
+                    crate::log::info(format!("listening (format: {}{preview})", format.name()));
                     Ok(())
                 }
             }
@@ -492,20 +537,39 @@ impl Shell {
         let s2 = Arc::clone(&stop);
         let p2 = Arc::clone(&pause);
         let tx = self.notes_tx.clone();
-        let thread = std::thread::spawn(move || listen_loop(d2, s2, p2, tx));
+        let views = Arc::new(Mutex::new(NotificationViews::default()));
+        let v2 = Arc::clone(&views);
+        let thread = std::thread::spawn(move || listen_loop(d2, s2, p2, tx, v2));
         self.listen = Some(Listen {
             dev,
             port,
             stop,
             pause,
             thread: Some(thread),
+            views,
         });
         Ok(())
     }
 
     fn run_gatt(&mut self, cli: &Cli, db: &DbOpts, action: &GattCmd) -> Result<()> {
+        let removed = if let GattCmd::Unsubscribe { uuid } = action {
+            crate::gatt_select(std::slice::from_ref(uuid), crate::ui::GattOp::Unsubscribe)?.targets
+        } else {
+            Vec::new()
+        };
+        let views = Arc::clone(&self.listen.as_ref().unwrap().views);
         self.run_on_dev(crate::gatt_timeout(cli, action), |dev| {
-            crate::gatt_on(cli, db, action, dev)
+            crate::gatt_on(cli, db, action, dev)?;
+            let mut views = views
+                .lock()
+                .map_err(|_| anyhow!("notification views lock poisoned"))?;
+            if matches!(action, GattCmd::Connect { .. } | GattCmd::Disconnect) {
+                views.0.clear();
+            }
+            for target in removed {
+                views.remove(&target);
+            }
+            Ok(())
         })
     }
 
@@ -531,7 +595,7 @@ impl Shell {
         // Drain queued notifications until quiet so a stream cannot hold the prompt.
         for _ in 0..32 {
             match dev.poll_notification() {
-                Ok(Some(n)) => println!("{}", notify_line(&n, ValueFormat::Hex)),
+                Ok(Some(n)) => println!("{}", listen.views.lock().unwrap().line(&n)),
                 Err(infishark::Error::Json(e)) => {
                     println!("notify: {e}");
                     break;
@@ -553,6 +617,16 @@ impl Shell {
         }
         if self.peripheral == Some("gatt") {
             self.peripheral = None;
+        }
+    }
+
+
+    fn stop_listen_for(&mut self, reason: &str) {
+        if self.listen.is_some() {
+            self.stop_listen();
+            crate::log::warn(format!(
+                "notification listening stopped: {reason}; use `ble gatt subscribe` to listen again"
+            ));
         }
     }
 
@@ -610,6 +684,74 @@ impl Shell {
     }
 }
 
+
+fn apply_interactive_format(cli: &mut Cli) {
+    if cli.json {
+        return;
+    }
+    if let Some(CliCommand::Ble {
+        action: BleCmd::Gatt { action },
+        ..
+    }) = &mut cli.command
+    {
+        match action {
+            GattCmd::Read { format, .. } | GattCmd::Subscribe { format, .. } => {
+                format.get_or_insert(ValueFormat::Auto);
+            }
+            _ => {}
+        }
+    }
+}
+
+
+fn subscription_uuid(uuid: &str) -> String {
+    infishark::hex::bluetooth_uuid(uuid).unwrap_or_else(|_| uuid.to_ascii_lowercase())
+}
+
+
+#[derive(Default)]
+struct NotificationViews(Vec<(crate::ui::GattTarget, ValueFormat, bool)>);
+
+
+impl NotificationViews {
+    fn set(&mut self, target: crate::ui::GattTarget, format: ValueFormat, json: bool) {
+        self.remove(&target);
+        self.0.push((target, format, json));
+    }
+
+    fn remove(&mut self, target: &crate::ui::GattTarget) {
+        self.0.retain(|(t, _, _)| match (t.handle, target.handle) {
+            (Some(a), Some(b)) => a != b,
+            _ => subscription_uuid(&t.uuid) != subscription_uuid(&target.uuid),
+        });
+    }
+
+    fn line(&self, n: &GattNotification) -> String {
+        let by_handle = self
+            .0
+            .iter()
+            .find(|(t, _, _)| n.handle != 0 && t.handle == Some(n.handle));
+        let view = by_handle.or_else(|| {
+            let mut matches = self.0.iter().filter(|(t, _, _)| {
+                (n.handle == 0 || t.handle.is_none())
+                    && subscription_uuid(&t.uuid) == subscription_uuid(&n.characteristic)
+            });
+            let first = matches.next();
+            // A UUID cannot identify one of multiple Report characteristics.
+            if matches.next().is_some() {
+                None
+            } else {
+                first
+            }
+        });
+        match view {
+            Some((_, _, true)) => serde_json::json!(n).to_string(),
+            Some((_, format, false)) => notify_line(n, *format),
+            None => notify_line(n, ValueFormat::Hex),
+        }
+    }
+}
+
 pub(crate) fn notify_line(n: &GattNotification, format: ValueFormat) -> String {
     let kind = if n.is_notify { "notify" } else { "indicate" };
     let id = brief_uuid(&n.characteristic);
@@ -639,28 +781,34 @@ fn listen_loop(
     stop: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
     tx: SyncSender<String>,
-) {
+    views: Arc<Mutex<NotificationViews>>,
+) -> std::result::Result<(), String> {
+    let mut watch = crate::gatt_watch::GattWatch::new();
     while !stop.load(Ordering::Relaxed) {
         if pause.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(2));
             continue;
         }
         let line = {
-            let Ok(mut d) = dev.lock() else {
-                break;
-            };
+            let mut d = dev
+                .lock()
+                .map_err(|_| "notification listener stopped: device lock poisoned".to_string())?;
             // Recheck after the lock so a command is not stuck behind another read.
             if pause.load(Ordering::Acquire) || stop.load(Ordering::Relaxed) {
                 None
             } else {
-                match d.poll_notification() {
-                    Ok(Some(n)) => Some(notify_line(&n, ValueFormat::Hex)),
+                let subscribed = !views.lock().unwrap().0.is_empty();
+                match if subscribed {
+                    watch.poll(&mut d)
+                } else {
+                    d.poll_notification()
+                } {
+                    Ok(Some(n)) => Some(views.lock().unwrap().line(&n)),
                     Ok(None) => None,
                     Err(infishark::Error::Timeout) | Err(infishark::Error::Interrupted) => None,
                     Err(infishark::Error::Json(e)) => Some(format!("notify: {e}")),
                     Err(e) => {
-                        let _ = tx.try_send(format!("notify: {e}"));
-                        break;
+                        return Err(format!("notification listener stopped: {e}"));
                     }
                 }
             }
@@ -670,6 +818,7 @@ fn listen_loop(
             let _ = tx.try_send(line);
         }
     }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -978,6 +1127,89 @@ impl Prompt for NanoPrompt {
 mod tests {
     use super::*;
 
+
+    fn command_format(cli: &Cli) -> Option<ValueFormat> {
+        match &cli.command {
+            Some(CliCommand::Ble {
+                action:
+                    BleCmd::Gatt {
+                        action: GattCmd::Read { format, .. } | GattCmd::Subscribe { format, .. },
+                    },
+                ..
+            }) => *format,
+            _ => panic!("expected a value-producing GATT command"),
+        }
+    }
+
+
+    #[test]
+    fn interactive_reads_and_subscriptions_preview_text_by_default() {
+        for action in ["read", "subscribe"] {
+            let mut cli =
+                Cli::try_parse_from(["infishark", "ble", "gatt", action, "2a19"]).unwrap();
+            assert_eq!(command_format(&cli), None);
+            apply_interactive_format(&mut cli);
+            let format = command_format(&cli).unwrap();
+            assert_eq!(format.render(b"Hi"), "48 69  \"Hi\"");
+            assert_eq!(format.render(&[0, 0xff]), "00 FF");
+            if action == "subscribe" {
+                let mut views = NotificationViews::default();
+                views.set(
+                    crate::ui::GattTarget {
+                        uuid: "2a19".into(),
+                        handle: Some(12),
+                        name: "Battery".into(),
+                        row: None,
+                        indicate: false,
+                    },
+                    format,
+                    cli.json,
+                );
+                assert!(
+                    views
+                        .line(&GattNotification {
+                            characteristic: "2a19".into(),
+                            handle: 12,
+                            is_notify: true,
+                            hex: "4869".into(),
+                        })
+                        .ends_with("  48 69  \"Hi\"")
+                );
+            }
+        }
+    }
+
+
+    #[test]
+    fn interactive_defaults_preserve_explicit_views_and_json_options() {
+        for action in ["read", "subscribe"] {
+            for format in ["hex", "hex-spaced", "ascii", "bits", "auto"] {
+                let mut cli = Cli::try_parse_from([
+                    "infishark",
+                    "ble",
+                    "gatt",
+                    action,
+                    "2a19",
+                    "--format",
+                    format,
+                ])
+                .unwrap();
+                let explicit = command_format(&cli);
+                apply_interactive_format(&mut cli);
+                assert_eq!(command_format(&cli), explicit);
+            }
+            for extra in [vec![], vec!["--format", "ascii"]] {
+                let mut args = vec!["infishark", "--json", "ble", "gatt", action, "2a19"];
+                args.extend(extra);
+                let mut cli = Cli::try_parse_from(args).unwrap();
+                let original = command_format(&cli);
+                apply_interactive_format(&mut cli);
+                assert_eq!(command_format(&cli), original);
+                assert!(cli.json);
+            }
+        }
+    }
+
     #[test]
     fn sig_uuid_is_shown_short() {
         assert_eq!(brief_uuid("00002A19-0000-1000-8000-00805F9B34FB"), "0x2a19");
@@ -1000,6 +1232,68 @@ mod tests {
             "[notify] 0x0018  0x2a4d  a1"
         );
     }
+
+    #[test]
+    fn subscription_views_distinguish_handles_update_and_remove_independently() {
+        let target = |handle| crate::ui::GattTarget {
+            uuid: "2a4d".into(),
+            handle: Some(handle),
+            name: "Report".into(),
+            row: None,
+            indicate: false,
+        };
+        let mut views = NotificationViews::default();
+        views.set(target(24), ValueFormat::Ascii, false);
+        views.set(target(50), ValueFormat::Bits, false);
+        let mut n = GattNotification {
+            characteristic: "00002A4D-0000-1000-8000-00805F9B34FB".into(),
+            handle: 24,
+            is_notify: true,
+            hex: "41".into(),
+        };
+        assert!(views.line(&n).ends_with("  \"A\""));
+        n.handle = 50;
+        assert!(views.line(&n).ends_with("  01000001"));
+        n.handle = 0;
+        assert!(views.line(&n).ends_with("  41")); // ambiguous UUID: retain hex
+        views.set(target(24), ValueFormat::Auto, false);
+        n.handle = 24;
+        assert!(views.line(&n).ends_with("  41  \"A\""));
+        views.remove(&target(24));
+        assert!(views.line(&n).ends_with("  41"));
+        n.handle = 50;
+        assert!(views.line(&n).ends_with("  01000001"));
+        views.set(target(50), ValueFormat::Ascii, true);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&views.line(&n)).unwrap(),
+            serde_json::json!(n)
+        );
+    }
+
+
+    #[test]
+    fn uuid_only_subscription_matches_short_and_canonical_uuid_notifications() {
+        let mut views = NotificationViews::default();
+        views.set(
+            crate::ui::GattTarget {
+                uuid: "2a19".into(),
+                handle: None,
+                name: "Battery".into(),
+                row: None,
+                indicate: false,
+            },
+            ValueFormat::Auto,
+            false,
+        );
+        let n = GattNotification {
+            characteristic: "00002a19-0000-1000-8000-00805f9b34fb".into(),
+            handle: 12,
+            is_notify: false,
+            hex: "4f4b".into(),
+        };
+        assert!(views.line(&n).ends_with("  4F 4B  \"OK\""));
+    }
+
     #[test]
     fn account_status_does_not_change_device_or_peripheral_prompts() {
         let (notes_tx, notes_rx) = sync_channel(1);
