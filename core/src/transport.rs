@@ -50,7 +50,6 @@ pub struct Transport<S> {
 }
 
 impl<S: Read + Write> Transport<S> {
-
     /// Serial writes already go straight to the driver. Its flush may call
     /// tcdrain/FlushFileBuffers, which can block outside the read/write timeout
     /// when a USB endpoint is occupied or no longer consuming data.
@@ -167,7 +166,6 @@ impl<S: Read + Write> Transport<S> {
         s
     }
 
-
     fn send_command(&mut self, opcode: u16, args: &[u8]) -> Result<u16> {
         let seq = self.next_seq();
         self.stream
@@ -264,7 +262,6 @@ impl<S: Read + Write> Transport<S> {
             true
         })
     }
-
 
     /// Deliver events while waiting for a response. The callback returns true
     /// for consumed frames; false retains the original frame for `next_event`,
@@ -388,7 +385,6 @@ mod tests {
         payload.extend_from_slice(body);
         frame::encode(PKT_RESPONSE, seq, &payload)
     }
-
 
     #[test]
     fn unbuffered_serial_commands_do_not_drain_before_waiting_for_response() {
@@ -535,7 +531,6 @@ mod tests {
         payload.extend_from_slice(body);
         frame::encode(PKT_EVENT, 0, &payload)
     }
-
 
     #[test]
     fn selective_event_watch_preserves_unconsumed_chunks_before_ack() {

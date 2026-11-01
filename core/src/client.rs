@@ -8,12 +8,10 @@ use serialport::SerialPort;
 use crate::hex;
 use crate::ieee80211;
 use crate::ir::{IrCapture, IrCode, RawIr};
-
 use crate::model::{
     AdapterConfig, AdapterTarget, BleDevice, BleScanOpts, GattConnectOpts, GattNotification,
     GattPairOpts, GattService, Network, SavedNetwork, WifiScanOpts,
 };
-
 use crate::protocol;
 use crate::serial;
 use crate::transport::{Response, Transport};
@@ -938,13 +936,11 @@ impl Device {
         self.json_command(protocol::CMD_BLE_GATT_LINK, b"")
     }
 
-
     /// Establish security on the current GATT link without reconnecting.
     /// Requires firmware that supports pairing an existing connection.
     pub fn gatt_pair(&mut self, opts: &GattPairOpts) -> Result<()> {
         self.gatt_pair_with(opts, |_| {})
     }
-
 
     /// [`Device::gatt_pair`] with pairing progress delivered while it runs.
     /// Validation happens before any command is sent; the request is not retried.
@@ -1389,4 +1385,3 @@ mod notification_during_command_tests {
         }
     }
 }
-

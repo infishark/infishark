@@ -17,9 +17,7 @@ use infishark::Device;
 use infishark::model::GattNotification;
 use reedline::{Color, Prompt, PromptEditMode, PromptHistorySearch, Reedline, Signal};
 
-
 use crate::gatt_format::ValueFormat;
-
 use crate::ports::{DeviceIdent, PortEntry};
 use crate::signals::{RUNNING, install_sigint};
 use crate::{BleCmd, Cli, Command as CliCommand, DbOpts, GattCmd, dispatch, ports};
@@ -215,9 +213,7 @@ impl Shell {
                         break;
                     }
                     if let Some(cmd) = host_command(line) {
-                        self.stop_listen();
-                        self.account_status = None;
-                        run_host(cmd);
+                        self.host(cmd);
                         continue;
                     }
                     if !self.builtin(line) {
@@ -265,7 +261,14 @@ impl Shell {
     }
 
     fn select(&mut self, arg: Option<&str>) {
-        self.refresh();
+        if arg.is_some() && arg == self.selected.as_deref() {
+            return;
+        }
+        // Keep displayed device numbers stable while the listener owns a port;
+        // probing that busy port would remove it from discovery results.
+        if self.listen.is_none() {
+            self.refresh();
+        }
         let Some(arg) = arg else {
             for (i, d) in self.devices.iter().enumerate() {
                 let mark = if self.selected.as_deref() == Some(d.name.as_str()) {
@@ -282,10 +285,13 @@ impl Shell {
             .ok()
             .or_else(|| arg.strip_prefix("nano")?.parse().ok());
         if let Some(i) = idx.filter(|&i| i < self.devices.len()) {
-            self.stop_listen();
-            self.selected = Some(self.devices[i].name.clone());
+            let port = self.devices[i].name.clone();
+            if self.selected.as_deref() != Some(&port) {
+                self.stop_listen_for("switching devices");
+                self.selected = Some(port);
+            }
         } else if self.index_of(arg).is_some() || port_exists(arg) {
-            self.stop_listen();
+            self.stop_listen_for("switching devices");
             self.selected = Some(arg.to_string());
         } else {
             crate::log::err(format!("no such device '{arg}' (try 'ports' or 'select')"));
@@ -308,13 +314,14 @@ impl Shell {
     }
 
     fn exec(&mut self, line: &str) {
+        self.flush_notes();
         let Some(toks) = shlex::split(line) else {
             crate::log::err("unbalanced quotes");
             return;
         };
         let is_help = toks.iter().any(|t| matches!(t.as_str(), "--help" | "-h"));
-        if !is_help && line.contains(['|', '>', '<']) {
-            self.stop_listen();
+        if !is_help && has_shell_operators(line) {
+            self.stop_listen_for("running a CLI pipeline or redirection");
             self.account_status = None;
             self.run_external(line);
             return;
@@ -372,8 +379,12 @@ impl Shell {
                         CliCommand::Ir {
                             action: crate::IrCmd::Save { .. },
                         } => dispatch(&cli, command),
+                        CliCommand::Ble {
+                            action: BleCmd::Show { .. } | BleCmd::List,
+                            ..
+                        } if !crate::LAST_BLE.lock().unwrap().is_empty() => dispatch(&cli, command),
                         _ => {
-                            self.stop_listen();
+                            self.stop_listen_for("running another device command");
                             dispatch(&cli, command)
                         }
                     };
@@ -422,6 +433,11 @@ impl Shell {
         {
             crate::log::err(format!("failed to run: {e}"));
         }
+    }
+
+    fn host(&mut self, cmd: &str) {
+        self.account_status = None;
+        run_host(cmd);
     }
 
     fn help(&self) {
@@ -615,11 +631,15 @@ impl Shell {
         if let Some(t) = l.thread.take() {
             let _ = t.join();
         }
+        // Print the old session's queued values before a new connection or
+        // device can announce itself, so they cannot appear to come from it.
+        while let Ok(line) = self.notes_rx.try_recv() {
+            println!("{line}");
+        }
         if self.peripheral == Some("gatt") {
             self.peripheral = None;
         }
     }
-
 
     fn stop_listen_for(&mut self, reason: &str) {
         if self.listen.is_some() {
@@ -630,9 +650,36 @@ impl Shell {
         }
     }
 
+    // Terminal errors live in the thread result, not the bounded notification
+    // queue, so a busy stream cannot hide the fact that listening has ended.
+    fn reap_listen(&mut self) -> Option<String> {
+        if !self.listen.as_ref()?.thread.as_ref()?.is_finished() {
+            return None;
+        }
+        let mut listen = self.listen.take().unwrap();
+        let result = listen.thread.take().unwrap().join();
+        if self.peripheral == Some("gatt") {
+            self.peripheral = None;
+        }
+        crate::LAST_GATT.lock().unwrap().clear();
+        match result {
+            Ok(Ok(())) => None,
+            Ok(Err(message)) => Some(message),
+            Err(_) => Some(
+                "notification listener stopped unexpectedly; reconnect and subscribe again".into(),
+            ),
+        }
+    }
+
     fn flush_notes(&mut self) {
         while let Ok(line) = self.notes_rx.try_recv() {
             println!("{line}");
+        }
+        if let Some(line) = self.reap_listen() {
+            while let Ok(note) = self.notes_rx.try_recv() {
+                println!("{note}");
+            }
+            crate::log::warn(line);
         }
         if let Some(line) = self.account_update() {
             println!("{MARGIN}{}", style(line).dim());
@@ -650,11 +697,18 @@ impl Shell {
 
     fn idle_until_key(&mut self) -> Result<()> {
         crossterm::terminal::enable_raw_mode()?;
-        let label = self.label();
+        let mut label = self.label();
         paint_prompt(&label);
         loop {
             while let Ok(line) = self.notes_rx.try_recv() {
                 paint_above(&label, &line);
+            }
+            if let Some(line) = self.reap_listen() {
+                while let Ok(note) = self.notes_rx.try_recv() {
+                    paint_above(&label, &note);
+                }
+                label = self.label();
+                paint_above(&label, &format!("! {line}"));
             }
             if let Some(line) = self.account_update() {
                 paint_above(&label, &style(line).dim().to_string());
@@ -684,7 +738,6 @@ impl Shell {
     }
 }
 
-
 fn apply_interactive_format(cli: &mut Cli) {
     if cli.json {
         return;
@@ -703,15 +756,12 @@ fn apply_interactive_format(cli: &mut Cli) {
     }
 }
 
-
 fn subscription_uuid(uuid: &str) -> String {
     infishark::hex::bluetooth_uuid(uuid).unwrap_or_else(|_| uuid.to_ascii_lowercase())
 }
 
-
 #[derive(Default)]
 struct NotificationViews(Vec<(crate::ui::GattTarget, ValueFormat, bool)>);
-
 
 impl NotificationViews {
     fn set(&mut self, target: crate::ui::GattTarget, format: ValueFormat, json: bool) {
@@ -819,6 +869,31 @@ fn listen_loop(
         }
     }
     Ok(())
+}
+
+// Operators inside a quoted or escaped value are payload bytes, not a request
+// to start another process (which would need to take over the serial port).
+fn has_shell_operators(line: &str) -> bool {
+    let mut quote = None;
+    let mut escaped = false;
+    for c in line.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if Some(c) == quote {
+            quote = None;
+        } else if quote.is_none() {
+            match c {
+                '\'' | '"' => quote = Some(c),
+                '|' | '>' | '<' => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -1127,6 +1202,265 @@ impl Prompt for NanoPrompt {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn listening_shell() -> (Shell, serialport::TTYPort) {
+        use serialport::SerialPort;
+        let (master, slave) = serialport::TTYPort::pair().unwrap();
+        let port = slave.name().unwrap();
+        drop(slave);
+        let dev = Device::open(Some(&port), LISTEN_MS).unwrap();
+        let (notes_tx, notes_rx) = sync_channel(64);
+        let dev = Arc::new(Mutex::new(dev));
+        let stop = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        let views = Arc::new(Mutex::new(NotificationViews::default()));
+        views.lock().unwrap().set(
+            crate::ui::GattTarget {
+                uuid: "2a19".into(),
+                handle: Some(12),
+                name: "Battery".into(),
+                row: None,
+                indicate: false,
+            },
+            ValueFormat::Auto,
+            false,
+        );
+        let (d, s, p, tx, v) = (
+            dev.clone(),
+            stop.clone(),
+            pause.clone(),
+            notes_tx.clone(),
+            views.clone(),
+        );
+        let thread = std::thread::spawn(move || listen_loop(d, s, p, tx, v));
+        (
+            Shell {
+                devices: vec![],
+                selected: Some(port.clone()),
+                peripheral: Some("gatt"),
+                listen: Some(Listen {
+                    dev,
+                    port,
+                    stop,
+                    pause,
+                    thread: Some(thread),
+                    views,
+                }),
+                account_status: None,
+                notes_tx,
+                notes_rx,
+            },
+            master,
+        )
+    }
+
+    #[cfg(unix)]
+    fn test_frame(kind: u8, seq: u16, body: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0xB5, 0x5A, 0xC1, 1, kind];
+        frame.extend_from_slice(&seq.to_le_bytes());
+        frame.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        frame.extend_from_slice(body);
+        let mut crc = 0xffffu16;
+        for byte in &frame[3..] {
+            crc ^= u16::from(*byte) << 8;
+            for _ in 0..8 {
+                crc = if crc & 0x8000 != 0 {
+                    (crc << 1) ^ 0x1021
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        frame.extend_from_slice(&crc.to_le_bytes());
+        frame
+    }
+
+    #[cfg(unix)]
+    fn send_notification(master: &mut serialport::TTYPort) {
+        let mut body = infishark::protocol::EVT_BLE_NOTIFY.to_le_bytes().to_vec();
+        body.push(infishark::protocol::RESP_JSON);
+        body.extend_from_slice(br#"{"char":"2a19","handle":12,"is_notify":true,"hex":"4f4b"}"#);
+        master
+            .write_all(&test_frame(infishark::protocol::PKT_EVENT, 0, &body))
+            .unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cached_ble_details_keep_receiving_subscribed_notifications() {
+        let (mut sh, mut master) = listening_shell();
+        let previous = std::mem::replace(
+            &mut *crate::LAST_BLE.lock().unwrap(),
+            vec![
+                serde_json::from_value(
+                    serde_json::json!({"address":"02:10:01:10:09:18", "name":"NORDIC", "rssi":-50}),
+                )
+                .unwrap(),
+            ],
+        );
+        sh.exec("ble show 0");
+        *crate::LAST_BLE.lock().unwrap() = previous;
+        let kept = sh.listen.is_some();
+        if kept {
+            send_notification(&mut master);
+        }
+        let note = sh.notes_rx.recv_timeout(Duration::from_secs(1));
+        sh.stop_listen();
+        assert!(kept, "ble show silently stopped the subscription listener");
+        assert!(note.unwrap().ends_with("4F 4B  \"OK\""));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn host_commands_keep_receiving_subscribed_notifications() {
+        let (mut sh, mut master) = listening_shell();
+        sh.host(":");
+        send_notification(&mut master);
+        let note = sh.notes_rx.recv_timeout(Duration::from_secs(1));
+        let active = sh.listen.is_some() && sh.label().contains("(gatt)");
+        sh.stop_listen();
+        assert!(active);
+        assert!(note.unwrap().ends_with("4F 4B  \"OK\""));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn selecting_the_current_device_keeps_its_listener_and_number() {
+        let (mut sh, mut master) = listening_shell();
+        let port = sh.selected.clone().unwrap();
+        sh.devices.push(PortEntry {
+            name: port.clone(),
+            kind: "USB".into(),
+            vid: None,
+            pid: None,
+            serial_number: None,
+            manufacturer: None,
+            product: None,
+            device: None,
+        });
+        for token in ["0", "nano0", port.as_str()] {
+            sh.select(Some(token));
+            assert!(sh.listen.is_some());
+            assert_eq!(sh.selected.as_deref(), Some(port.as_str()));
+            assert_eq!(sh.label(), "nano0 (gatt)");
+        }
+        send_notification(&mut master);
+        let note = sh.notes_rx.recv_timeout(Duration::from_secs(1));
+        sh.stop_listen();
+        assert!(note.unwrap().ends_with("4F 4B  \"OK\""));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn listener_errors_survive_a_full_queue_and_clear_the_prompt() {
+        let (mut sh, master) = listening_shell();
+        for _ in 0..64 {
+            sh.notes_tx.try_send("queued notification".into()).unwrap();
+        }
+        drop(master);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !sh
+            .listen
+            .as_ref()
+            .unwrap()
+            .thread
+            .as_ref()
+            .unwrap()
+            .is_finished()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "closed serial port left listener alive"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let message = sh.reap_listen().expect("listener error was lost");
+        assert!(message.contains("notification listener stopped"));
+        assert!(sh.listen.is_none());
+        assert!(!sh.label().contains("(gatt)"));
+        assert_eq!(
+            sh.reap_listen(),
+            None,
+            "failure should only be reported once"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ble_disconnect_is_reported_and_clears_the_listening_prompt() {
+        use serialport::SerialPort;
+        use std::io::Read;
+        let (mut sh, mut master) = listening_shell();
+        master.set_timeout(Duration::from_secs(4)).unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut header = [0; 9];
+            master.read_exact(&mut header).unwrap();
+            let len = u16::from_le_bytes([header[7], header[8]]) as usize;
+            let mut request = vec![0; len + 2];
+            master.read_exact(&mut request).unwrap();
+            assert_eq!(
+                &request[..2],
+                &infishark::protocol::CMD_BLE_GATT_LINK.to_le_bytes()
+            );
+            let mut response = request[..2].to_vec();
+            response.extend_from_slice(&[
+                infishark::protocol::ERR_INTERNAL,
+                infishark::protocol::RESP_JSON,
+            ]);
+            response
+                .extend_from_slice(br#"{"error":"link failed","reason":"not connected","code":0}"#);
+            master
+                .write_all(&test_frame(
+                    infishark::protocol::PKT_RESPONSE,
+                    u16::from_le_bytes([header[5], header[6]]),
+                    &response,
+                ))
+                .unwrap();
+            master
+        });
+        let _master = peer.join().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !sh
+            .listen
+            .as_ref()
+            .unwrap()
+            .thread
+            .as_ref()
+            .unwrap()
+            .is_finished()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "BLE disconnect left listener alive"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let message = sh.reap_listen().expect("BLE disconnect was silent");
+        assert!(
+            message.contains("GATT disconnected; subscriptions ended"),
+            "{message}"
+        );
+        assert!(sh.listen.is_none());
+        assert!(!sh.label().contains("(gatt)"));
+    }
+
+    #[test]
+    fn quoted_payload_operators_do_not_start_a_cli_pipeline() {
+        for line in [
+            r#"ble gatt write 5 "a|b>c<d" --format ascii"#,
+            r#"ble gatt write 5 'a|b>c<d' --format ascii"#,
+            r"ble gatt write 5 a\|b --format ascii",
+        ] {
+            assert!(!has_shell_operators(line), "{line}");
+        }
+        for line in [
+            "ble gatt read 5 | xxd -r -p",
+            "ble gatt read 5 > value.hex",
+            r#"ble gatt write 5 "a|b" --format ascii > result.txt"#,
+        ] {
+            assert!(has_shell_operators(line), "{line}");
+        }
+    }
 
     fn command_format(cli: &Cli) -> Option<ValueFormat> {
         match &cli.command {
@@ -1140,7 +1474,6 @@ mod tests {
             _ => panic!("expected a value-producing GATT command"),
         }
     }
-
 
     #[test]
     fn interactive_reads_and_subscriptions_preview_text_by_default() {
@@ -1178,7 +1511,6 @@ mod tests {
             }
         }
     }
-
 
     #[test]
     fn interactive_defaults_preserve_explicit_views_and_json_options() {
@@ -1232,7 +1564,6 @@ mod tests {
             "[notify] 0x0018  0x2a4d  a1"
         );
     }
-
     #[test]
     fn subscription_views_distinguish_handles_update_and_remove_independently() {
         let target = |handle| crate::ui::GattTarget {
@@ -1269,7 +1600,6 @@ mod tests {
             serde_json::json!(n)
         );
     }
-
 
     #[test]
     fn uuid_only_subscription_matches_short_and_canonical_uuid_notifications() {

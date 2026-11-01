@@ -8,14 +8,10 @@ mod deauth;
 mod flash;
 mod fwota;
 mod gatt_assigned;
-
 mod gatt_format;
-
 mod gatt_names;
 mod gatt_recon;
-
 mod gatt_watch;
-
 mod handshake;
 mod hid;
 mod hidraw;
@@ -42,7 +38,6 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
-
 
 use gatt_format::{ValueFormat, WriteFormat};
 
@@ -4118,7 +4113,6 @@ fn cmd_mitm(
     Ok(())
 }
 
-
 fn pair_event_message(v: &serde_json::Value) -> Option<String> {
     let step = v.get("step").and_then(|x| x.as_str()).unwrap_or("");
     if step == "passkey" {
@@ -4187,11 +4181,9 @@ fn print_mitm_event(v: &serde_json::Value) {
     }
 }
 
-
 fn pairing_auth_requested(mitm: bool, io_cap: Option<u8>, passkey: Option<u32>) -> bool {
     mitm || passkey.is_some() || matches!(io_cap, Some(0 | 1 | 2 | 4))
 }
-
 
 fn pairing_io_cap(io_cap: Option<u8>, passkey: Option<u32>, mitm: bool) -> u8 {
     io_cap.unwrap_or(if passkey.is_some() {
@@ -4203,7 +4195,6 @@ fn pairing_io_cap(io_cap: Option<u8>, passkey: Option<u32>, mitm: bool) -> u8 {
     })
 }
 
-
 fn security_flag(link: &serde_json::Value, key: &str) -> &'static str {
     match link.get(key).and_then(|v| v.as_bool()) {
         Some(true) => "true",
@@ -4211,7 +4202,6 @@ fn security_flag(link: &serde_json::Value, key: &str) -> &'static str {
         None => "unknown",
     }
 }
-
 
 fn gatt_link_summary(link: &serde_json::Value) -> String {
     let address = link
@@ -4226,7 +4216,6 @@ fn gatt_link_summary(link: &serde_json::Value) -> String {
         security_flag(link, "bonded"),
     )
 }
-
 
 fn verify_gatt_security(
     link: &serde_json::Value,
@@ -4252,7 +4241,6 @@ fn verify_gatt_security(
     Ok(())
 }
 
-
 fn print_gatt_link(cli: &Cli, link: &serde_json::Value) -> Result<()> {
     if cli.json {
         return print_value(link, true);
@@ -4269,7 +4257,6 @@ fn print_gatt_link(cli: &Cli, link: &serde_json::Value) -> Result<()> {
     }
     Ok(())
 }
-
 
 fn report_gatt_connected(cli: &Cli, dev: &mut Device, required: bool, mitm: bool) -> Result<()> {
     if cli.json && !required {
@@ -4304,7 +4291,6 @@ fn report_gatt_connected(cli: &Cli, dev: &mut Device, required: bool, mitm: bool
         }
     }
 }
-
 
 fn gatt_access_error(cli: &Cli, error: infishark::Error) -> anyhow::Error {
     if !cli.json {
@@ -4741,7 +4727,6 @@ fn char_set_spec(char: &str, value: &str, notify: bool) -> serde_json::Value {
     serde_json::json!({ "char": char, "value": value, "notify": notify })
 }
 
-
 /// Keep the legacy foreground NDJSON stream unless a human format was requested.
 fn stream_gatt_notifications(
     out: &mut impl Write,
@@ -4988,7 +4973,6 @@ mod qol_tests {
     }
 }
 
-
 #[cfg(test)]
 mod gatt_write_tests {
     use super::*;
@@ -5093,8 +5077,6 @@ mod gatt_write_tests {
 #[cfg(test)]
 mod gatt_format_tests {
     use super::*;
-
-
 
     #[test]
     fn format_flags_parse_for_reads_and_subscriptions_without_changing_defaults() {
@@ -5264,12 +5246,9 @@ mod gatt_format_tests {
     }
 }
 
-
 #[cfg(test)]
 mod pairing_ux_tests {
     use super::*;
-
-
 
     #[test]
     fn status_and_pair_parse_with_separate_pairing_deadline() {
@@ -5407,4 +5386,3 @@ mod pairing_ux_tests {
         assert!(message.contains("checking"), "{message}");
     }
 }
-
