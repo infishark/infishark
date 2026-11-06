@@ -1,117 +1,111 @@
-# infishark CLI installer for Windows.
-#
-# Prefers a prebuilt infishark.exe from Gitea Releases; otherwise builds from
-# source with the local Rust + MSVC toolchain. Install root: %USERPROFILE%\.infishark\bin
-#
+# InfiShark CLI installer for Windows.
 # irm https://cdn.infishark.com/install.ps1 | iex
-
 $ErrorActionPreference = 'Stop'
-
-$repo   = 'infishark/infishark'
-$dest   = Join-Path $env:USERPROFILE '.infishark\bin'
-$bin    = Join-Path $dest 'infishark.exe'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$repo = 'infishark/infishark'
+$cdn = 'https://cdn.infishark.com'
 $target = 'x86_64-pc-windows-msvc'
+$dest = if ($env:INFISHARK_BIN_DIR) { $env:INFISHARK_BIN_DIR } else { Join-Path $env:USERPROFILE '.infishark\bin' }
+$bin = Join-Path $dest 'infishark.exe'
+$targets = @('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-apple-darwin', 'aarch64-apple-darwin', 'x86_64-pc-windows-msvc')
 
-function Say([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
-function Warn([string]$m) { Write-Host "note: $m" -ForegroundColor Yellow }
-function Fail([string]$m) { throw $m }
-
-function Resolve-ReleaseTag {
-    try {
-        $release = Invoke-RestMethod -Uri "https://git.infishark.com/api/v1/repos/$repo/releases/latest" -TimeoutSec 30
-    } catch {
-        Fail "Could not determine the latest release. Check your connection and re-run."
+function Say([string]$message) { Write-Host "==> $message" -ForegroundColor Cyan }
+function Warn([string]$message) { Write-Host "note: $message" -ForegroundColor Yellow }
+function Get-WebFile([string]$url, [string]$path) {
+    if (-not $url.StartsWith('https://', [StringComparison]::Ordinal)) { throw 'Release downloads require HTTPS.' }
+    Invoke-WebRequest -Uri $url -OutFile $path -UseBasicParsing -TimeoutSec 180 -UserAgent 'infishark-installer/1' | Out-Null
+}
+function Read-ReleaseManifest([string]$text) {
+    if ($text.Length -gt 16384 -or $text -match '[^\x00-\x7f]') { throw 'Invalid R2 release manifest.' }
+    $lines = @($text.TrimEnd("`r", "`n") -split '\r?\n')
+    if ($lines.Count -ne 8 -or $lines[0] -cne 'infishark-cli-release 1') { throw 'Unknown release manifest format.' }
+    if ($lines[1] -cnotmatch '^version ((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))$') { throw 'Invalid release version.' }
+    $version = $Matches[1]
+    if ($lines[2] -cnotmatch '^revision ([1-9][0-9]*)$') { throw 'Invalid distribution revision.' }
+    $revision = [uint32]$Matches[1]
+    $assets = @{}
+    foreach ($line in $lines[3..7]) {
+        if ($line -cnotmatch '^asset ([a-z0-9_-]+) ([0-9a-f]{64}) ([1-9][0-9]*)$') { throw 'Invalid release asset.' }
+        $assetTarget = $Matches[1]; $digest = $Matches[2]; $size = [uint64]$Matches[3]
+        if ($targets -cnotcontains $assetTarget -or $assets.ContainsKey($assetTarget) -or $size -gt 268435456) { throw 'Invalid release asset.' }
+        $assets[$assetTarget] = @{ Sha256 = $digest; Size = $size }
     }
-    $tag = $release.tag_name
-    if ($tag -notmatch '^v[0-9][0-9A-Za-z._+-]*$') {
-        Fail "Latest release lookup returned an invalid tag."
+    return @{ Version = $version; Revision = $revision; Assets = $assets }
+}
+function Resolve-GitHubTag {
+    $response = Invoke-WebRequest -Uri "https://github.com/$repo/releases/latest" -Method Head -UseBasicParsing -TimeoutSec 30
+    $releaseUri = $null
+    $baseProperty = $response.PSObject.Properties['BaseResponse']
+    if ($baseProperty -and $baseProperty.Value) {
+        $uriProperty = $baseProperty.Value.PSObject.Properties['ResponseUri']
+        if ($uriProperty) { $releaseUri = $uriProperty.Value } else {
+            $requestProperty = $baseProperty.Value.PSObject.Properties['RequestMessage']
+            if ($requestProperty -and $requestProperty.Value) {
+                $requestUriProperty = $requestProperty.Value.PSObject.Properties['RequestUri']
+                if ($requestUriProperty) { $releaseUri = $requestUriProperty.Value }
+            }
+        }
     }
+    $prefix = "https://github.com/$repo/releases/tag/"
+    if ($releaseUri -isnot [uri] -or -not $releaseUri.AbsoluteUri.StartsWith($prefix, [StringComparison]::Ordinal)) { throw 'Unexpected GitHub release URL.' }
+    $tag = $releaseUri.AbsoluteUri.Substring($prefix.Length)
+    if ($tag -cnotmatch '^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$') { throw 'Invalid GitHub release tag.' }
     return $tag
 }
 
-function Assert-Exe([string]$path) {
-    if (-not (Test-Path -LiteralPath $path)) {
-        Fail "Expected binary missing: $path"
-    }
-    if ((Get-Item -LiteralPath $path).Length -le 0) {
-        Fail "Expected binary is empty: $path"
-    }
-}
-
-$releaseTag = Resolve-ReleaseTag
-New-Item -ItemType Directory -Force -Path $dest | Out-Null
-
-$installed = $false
-$url = "https://git.infishark.com/$repo/releases/download/$releaseTag/infishark-$target.zip"
-
-$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) (
-    'infishark-install-' + [guid]::NewGuid().ToString('n'))
-New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-$zip = Join-Path $tmpDir 'infishark.zip'
+if (-not [Environment]::Is64BitOperatingSystem) { throw 'The prebuilt Windows CLI requires a 64-bit operating system.' }
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ('infishark-install-' + [guid]::NewGuid().ToString('n'))
+New-Item -ItemType Directory -Path $tmp | Out-Null
+$staged = $null
 try {
-    Say "Installing prebuilt infishark $releaseTag ($target)"
-    Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-    if (-not (Test-Path -LiteralPath $zip) -or (Get-Item -LiteralPath $zip).Length -le 0) {
-        Fail "download empty or missing"
+    $manifestPath = Join-Path $tmp 'latest.txt'
+    $manifestAvailable = $false
+    try { Get-WebFile "$cdn/cli/latest.txt" $manifestPath; $manifestAvailable = $true } catch {
+        Warn 'R2 release lookup unavailable; using GitHub. This release uses the updater published on GitHub.'
     }
-    $checksums = (Invoke-WebRequest -Uri "https://git.infishark.com/$repo/releases/download/$releaseTag/SHA256SUMS" -UseBasicParsing).Content
-    $assetName = "infishark-$target.zip"
-    $matching = @($checksums -split "`n" | Where-Object { $_ -match ('^[a-f0-9]{64}  ' + [regex]::Escape($assetName) + '\s*$') })
-    if ($matching.Count -ne 1) { Fail "Release checksum missing or ambiguous." }
-    $expected = ($matching[0] -split '\s+')[0]
-    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) {
-        Fail "Release checksum mismatch."
+    $name = "infishark-$target.zip"
+    if ($manifestAvailable) {
+        $manifest = Read-ReleaseManifest ([IO.File]::ReadAllText($manifestPath))
+        $version = $manifest.Version; $revision = $manifest.Revision
+        $digest = $manifest.Assets[$target].Sha256; $expectedSize = $manifest.Assets[$target].Size
+        $url = "$cdn/cli/releases/v$version/r$revision/$name"
+        Say "Installing InfiShark v$version from R2 (distribution revision $revision, $target)"
+    } else {
+        $tag = Resolve-GitHubTag
+        $base = "https://github.com/$repo/releases/download/$tag"
+        $sumsPath = Join-Path $tmp 'SHA256SUMS'
+        Get-WebFile "$base/SHA256SUMS" $sumsPath
+        if ((Get-Item -LiteralPath $sumsPath).Length -gt 65536) { throw 'Release checksum file is too large.' }
+        $hashes = @(Get-Content -LiteralPath $sumsPath | ForEach-Object {
+            if ($_ -cmatch ('^([0-9a-f]{64})\s+\*?' + [regex]::Escape($name) + '$')) { $Matches[1] }
+        })
+        if ($hashes.Count -ne 1) { throw 'Missing or invalid GitHub checksum.' }
+        $digest = $hashes[0]; $expectedSize = $null
+        $url = "$base/$name"
+        Say "Installing InfiShark $tag from GitHub ($target)"
     }
-    Expand-Archive -Path $zip -DestinationPath $tmpDir -Force
-    $found = Get-ChildItem -Path $tmpDir -Filter 'infishark.exe' -Recurse -File |
-        Select-Object -First 1
-    if (-not $found) {
-        Fail "archive has no infishark.exe"
-    }
-    Copy-Item -LiteralPath $found.FullName -Destination $bin -Force
-    Assert-Exe $bin
-    $installed = $true
-} catch {
-    Warn "prebuilt unavailable ($($_.Exception.Message)); trying source build"
+    $zip = Join-Path $tmp $name
+    Get-WebFile $url $zip
+    $size = (Get-Item -LiteralPath $zip).Length
+    if ($size -le 0 -or $size -gt 268435456 -or ($null -ne $expectedSize -and $size -ne $expectedSize)) { throw 'Archive size does not match; installation stopped.' }
+    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $digest) { throw 'Archive checksum does not match; installation stopped.' }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        $entries = @($archive.Entries | Where-Object { $_.FullName -ceq 'infishark.exe' })
+        if ($entries.Count -ne 1 -or $entries[0].Length -le 0 -or $entries[0].Length -gt 268435456) { throw 'Archive has no unique CLI executable.' }
+        $exe = Join-Path $tmp 'infishark.exe'
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $exe, $false)
+    } finally { $archive.Dispose() }
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+    $staged = Join-Path $dest ('.infishark-install-' + [guid]::NewGuid().ToString('n') + '.exe')
+    Copy-Item -LiteralPath $exe -Destination $staged
+    if (Test-Path -LiteralPath $bin) { [IO.File]::Replace($staged, $bin, [NullString]::Value) } else { [IO.File]::Move($staged, $bin) }
+    $staged = $null
 } finally {
-    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($staged -and (Test-Path -LiteralPath $staged)) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
-
-if (-not $installed) {
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-        Fail @"
-No prebuilt binary and Rust is not installed.
-Install Rust from https://rustup.rs, plus Visual Studio Build Tools 2022 with
-the "Desktop development with C++" workload (MSVC + Windows SDK), then re-run.
-"@
-    }
-
-    $link = Get-Command link.exe -ErrorAction SilentlyContinue
-    if ($null -eq $link) {
-        Warn "link.exe not on PATH. Open 'x64 Native Tools Command Prompt for VS' (or install VS Build Tools MSVC + Windows SDK) before building from source."
-    } elseif ($link.Source -notmatch '[\\/]Microsoft Visual Studio[\\/]') {
-        Warn "link.exe is '$($link.Source)' - not MSVC. Put Visual Studio's linker first on PATH, or remove the other link.exe (e.g. Git/Hermes usr\bin)."
-    }
-
-    Say "Building infishark $releaseTag from source (needs MSVC; Smart App Control may block unsigned cargo build scripts)"
-    $cargoRoot = Split-Path $dest -Parent
-    & cargo install --git "https://git.infishark.com/$repo" --tag $releaseTag --locked --force infishark-cli --root $cargoRoot
-    if ($LASTEXITCODE -ne 0) {
-        Fail @"
-cargo install failed (exit $LASTEXITCODE).
-Requirements for a Windows source build:
-  - Rust (rustup) with the stable MSVC toolchain
-  - Visual Studio Build Tools 2022: MSVC + Windows SDK
-  - MSVC link.exe on PATH (not a Unix link.exe from Git)
-  - Windows Smart App Control may block unsigned cargo build-script EXEs;
-    use the prebuilt release binary, or temporarily allow the build under SAC.
-"@
-    }
-    Assert-Exe $bin
-}
-
-Say "Installed infishark.exe to $dest"
-if (";$env:Path;" -notlike "*;$dest;*") {
-    Warn "add it to PATH -> setx PATH `"$dest;$env:Path`""
-}
-Say "Done. Run: infishark ports"
+Say "Installed InfiShark to $bin"
+if (";$env:Path;" -notlike "*;$dest;*") { Warn "Add the CLI directory to your user PATH: $dest" }
+Say 'Done. Run: infishark ports'

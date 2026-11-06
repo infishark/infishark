@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       verify_cdn:
-        description: Verify canonical CDN bytes after publication
+        description: Verify published installer bytes
         type: boolean
         default: false
       installer_url:
@@ -12,86 +12,53 @@ on:
         type: string
         default: https://cdn.infishark.com/install.ps1
   push:
-    branches:
-      - 'fix/installer-*'
+    branches: [main]
   pull_request:
     paths:
-      - 'install.sh'
-      - 'install.ps1'
-      - '.github/workflows/installer-checks.yml'
+      - install.sh
+      - install.ps1
+      - distribution/**
+      - .github/workflows/installer-checks.yml
 
 permissions:
   contents: read
 
 jobs:
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 distribution/test-shell-installer.py
+
   powershell:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - name: Check PowerShell 5.1 and 7 syntax and API release resolution
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked -p infishark-cli
+      - name: Check PowerShell 5.1 installer
+        shell: powershell
+        run: ./distribution/test-windows-installer.ps1 -Executable ./target/debug/infishark.exe
+      - name: Check PowerShell 7 installer
+        shell: pwsh
+        run: ./distribution/test-windows-installer.ps1 -Executable ./target/debug/infishark.exe
+      - name: Verify published transport
+        if: github.event_name == 'workflow_dispatch' && inputs.verify_cdn
         shell: powershell
         env:
-          VERIFY_INSTALLER_CDN: ${{ inputs.verify_cdn && '1' || '0' }}
-          INSTALLER_TEST_URL: ${{ inputs.installer_url || 'https://cdn.infishark.com/install.ps1' }}
+          INSTALLER_TEST_URL: ${{ inputs.installer_url }}
         run: |
-          $check = @'
-          Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
+          $url = [uri]$env:INSTALLER_TEST_URL
+          if ($url.Scheme -ne 'https') { throw 'Installer transport must use HTTPS' }
+          $download = Join-Path $env:RUNNER_TEMP 'infishark-installer.ps1'
+          Invoke-WebRequest -Uri $url -OutFile $download -UseBasicParsing -TimeoutSec 30
+          $actual = (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash
+          $text = (Get-Content -LiteralPath install.ps1 -Raw -Encoding UTF8).Replace("`r`n", "`n")
+          $algorithm = [Security.Cryptography.SHA256]::Create()
+          $expected = [BitConverter]::ToString($algorithm.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))).Replace('-', '')
+          if ($actual -ne $expected) { throw 'Published bytes differ from the reviewed installer' }
           $tokens = $null
           $errors = $null
-          $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $pwd 'install.ps1'), [ref]$tokens, [ref]$errors)
-          if ($errors) { throw (($errors | ForEach-Object { $_.Message }) -join '; ') }
-          foreach ($name in @('Fail', 'Resolve-ReleaseTag')) {
-            $definition = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true))
-            if ($definition.Count -ne 1) { throw "Missing function: $name" }
-            . ([scriptblock]::Create($definition[0].Extent.Text))
-          }
-          $repo = 'infishark/infishark'
-          $script:expectedApi = 'https://git.infishark.com/api/v1/repos/infishark/infishark/releases/latest'
-          function Invoke-RestMethod {
-            param([string]$Uri, [int]$TimeoutSec)
-            if ($Uri -ne $script:expectedApi -or $TimeoutSec -ne 30) {
-              throw 'Unexpected release API request'
-            }
-            $script:mockRelease
-          }
-          foreach ($tag in @('v0.3.2', 'v1.2.3-beta.1+build_42')) {
-            $script:mockRelease = [pscustomobject]@{ tag_name = $tag }
-            if ((Resolve-ReleaseTag) -ne $tag) { throw 'Release API tag was not preserved' }
-          }
-          foreach ($tag in @('', 'v', '0.3.2', 'v../0.3.2', 'v0.3.2/extra', 'v0.3.2?x=1', 'v0.3.2 with spaces', $null)) {
-            $script:mockRelease = [pscustomobject]@{ tag_name = $tag }
-            $rejected = $false
-            try { Resolve-ReleaseTag | Out-Null } catch { $rejected = $_.Exception.Message -match 'invalid tag' }
-            if (-not $rejected) { throw 'Invalid release API tag was accepted' }
-          }
-          function Invoke-RestMethod { throw 'synthetic lookup failure' }
-          $rejected = $false
-          try { Resolve-ReleaseTag | Out-Null } catch { $rejected = $_.Exception.Message -match 'Could not determine the latest release' }
-          if (-not $rejected) { throw 'Lookup failure did not stop resolution' }
-          Remove-Item Function:Invoke-RestMethod
-          if ((Resolve-ReleaseTag) -notmatch '^v[0-9][0-9A-Za-z._+-]*$') { throw 'Actual latest release API lookup failed' }
-          if ($env:VERIFY_INSTALLER_CDN -eq '1') {
-            $transportUrl = $env:INSTALLER_TEST_URL
-            $download = Join-Path $env:RUNNER_TEMP ('infishark-cdn-' + $PSVersionTable.PSVersion.Major + '.ps1')
-            Invoke-WebRequest -Uri $transportUrl -OutFile $download -UseBasicParsing -TimeoutSec 30
-            $actualHash = (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash
-            $expectedText = (Get-Content -LiteralPath 'install.ps1' -Raw -Encoding UTF8).Replace("`r`n", "`n")
-            $algorithm = [System.Security.Cryptography.SHA256]::Create()
-            $expectedHash = [BitConverter]::ToString($algorithm.ComputeHash([Text.Encoding]::UTF8.GetBytes($expectedText))).Replace('-', '')
-            $downloadedText = Invoke-RestMethod -Uri $transportUrl -TimeoutSec 30
-            if ($downloadedText -isnot [string]) { throw 'Canonical irm transport did not return script text' }
-            $errors = $null
-            [System.Management.Automation.Language.Parser]::ParseInput($downloadedText, [ref]$tokens, [ref]$errors) | Out-Null
-            if ($errors) { throw ('Canonical irm script parse failed: ' + ($errors | Out-String)) }
-            if ($actualHash -ne $expectedHash) { throw 'Canonical CDN bytes differ from reviewed installer' }
-            Write-Output ('TRANSPORT_URL=' + $transportUrl + '; CDN_SHA256=' + $actualHash + '; MATCHES_REVIEWED=' + ($actualHash -eq $expectedHash))
-          }
-          Write-Output ('PASS: syntax, API tag validation, rejection guards and actual API on PowerShell ' + $PSVersionTable.PSVersion)
-          '@
-          $testPath = Join-Path $env:RUNNER_TEMP 'infishark-installer-resolver-check.ps1'
-          Set-Content -LiteralPath $testPath -Value $check
-          & powershell.exe -NoProfile -File $testPath
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & pwsh.exe -NoProfile -File $testPath
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [Management.Automation.Language.Parser]::ParseFile($download, [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors) { throw ($errors | Out-String) }
