@@ -27,6 +27,7 @@ mod signals;
 mod target;
 mod tx;
 mod ui;
+mod updater;
 mod vendors;
 mod wifi_analysis;
 mod wifi_mitm;
@@ -180,7 +181,11 @@ enum Command {
         action: manage::ManageCmd,
     },
     /// Update the infishark CLI binary to the latest published release.
-    Update,
+    Update {
+        /// Check available releases without replacing the CLI.
+        #[arg(long)]
+        check: bool,
+    },
     /// Flash Nano firmware over USB.
     Flash {
         #[command(subcommand)]
@@ -1462,7 +1467,7 @@ fn dispatch(cli: &Cli, command: &Command) -> Result<()> {
         Command::Ir { action } => cmd_ir(cli, action),
         Command::Files { action } => cmd_files(cli, action),
         Command::Manage { db, action } => manage::run(cli.json, db, action),
-        Command::Update => cmd_update(),
+        Command::Update { check } => updater::run(*check),
         Command::Flash { action } => match action {
             None | Some(FlashCmd::Versions) => flash::catalog(cli.json, cli.port.as_deref()),
             Some(FlashCmd::Latest { ch }) => flash_install(cli, "latest", ch.beta, ch.yes),
@@ -1532,23 +1537,6 @@ fn dispatch(cli: &Cli, command: &Command) -> Result<()> {
             }),
         },
     }
-}
-
-fn cmd_update() -> Result<()> {
-    let status = self_update::backends::github::Update::configure()
-        .repo_owner("infishark")
-        .repo_name("infishark")
-        .bin_name("infishark")
-        .current_version(env!("CARGO_PKG_VERSION"))
-        .show_download_progress(true)
-        .build()?
-        .update()?;
-    if status.updated() {
-        println!("Updated to {}.", status.version());
-    } else {
-        println!("Already up to date ({}).", status.version());
-    }
-    Ok(())
 }
 
 fn flash_install(cli: &Cli, tag: impl Into<String>, beta: bool, yes: bool) -> Result<()> {
