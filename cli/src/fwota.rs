@@ -260,15 +260,63 @@ pub fn download_verified(url: &str, expected_sha256: &str, dest: &Path) -> Resul
 
 fn copy_to(url: &str, dest: &Path, expected_sha256: Option<&str>) -> Result<u64> {
     let resp = get(url)?;
-    let mut reader = resp.into_reader();
+    store_download(resp.into_reader(), dest, expected_sha256)
+}
+
+struct PartialDownload {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl PartialDownload {
+    fn create(dest: &Path) -> Result<Self> {
+        let path = dest
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(
+                ".infishark-download-{:016x}.tmp",
+                rand::random::<u64>()
+            ));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("create firmware download in {}", dest.display()))?;
+        Ok(Self {
+            path,
+            file: Some(file),
+        })
+    }
+
+    fn commit(mut self, dest: &Path) -> Result<()> {
+        let mut file = self.file.take().expect("uncommitted download");
+        file.flush().context("flush firmware download")?;
+        file.sync_all().context("sync firmware download")?;
+        drop(file);
+        std::fs::rename(&self.path, dest).context("commit verified firmware download")
+    }
+}
+
+impl Drop for PartialDownload {
+    fn drop(&mut self) {
+        // Close before unlinking, including on Windows.
+        self.file.take();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn store_download(
+    mut reader: impl Read,
+    dest: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<u64> {
     let mut hasher = expected_sha256.map(|_| Sha256::new());
-    let mut file =
-        std::fs::File::create(dest).with_context(|| format!("create {}", dest.display()))?;
+    let mut partial = PartialDownload::create(dest)?;
+    let file = partial.file.as_mut().expect("uncommitted download");
     let mut buf = [0u8; 16 * 1024];
     let mut total = 0u64;
     loop {
         if !crate::signals::RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
-            let _ = std::fs::remove_file(dest);
             return Err(crate::signals::cancelled());
         }
         let n = reader.read(&mut buf).context("reading firmware")?;
@@ -285,10 +333,11 @@ fn copy_to(url: &str, dest: &Path, expected_sha256: Option<&str>) -> Result<u64>
     if let (Some(h), Some(expect)) = (hasher, expected_sha256) {
         let got = hex::encode_lower(&h.finalize());
         if got != expect.to_ascii_lowercase() {
-            let _ = std::fs::remove_file(dest);
             bail!("firmware SHA-256 mismatch (got {got})");
         }
     }
+    crate::signals::ensure_running()?;
+    partial.commit(dest)?;
     Ok(total)
 }
 
@@ -307,6 +356,54 @@ pub fn cache_path(kind: &str, tag: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_download_keeps_previous_verified_image_and_removes_partial_file() {
+        struct Broken(bool);
+        impl Read for Broken {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 {
+                    return Err(std::io::Error::other("stream lost"));
+                }
+                self.0 = true;
+                buf[..3].copy_from_slice(b"new");
+                Ok(3)
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "infishark-download-test-{:016x}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("firmware.bin");
+        std::fs::write(&dest, b"verified old image").unwrap();
+        assert!(store_download(Broken(false), &dest, None).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"verified old image");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_complete_verified_download_replaces_the_cached_image() {
+        let dir = std::env::temp_dir().join(format!(
+            "infishark-download-test-{:016x}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("firmware.bin");
+        std::fs::write(&dest, b"old image").unwrap();
+        // Published SHA-256 test vector for the three-byte ASCII string "abc".
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(
+            store_download(b"abc".as_slice(), &dest, Some(hash)).unwrap(),
+            3
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+        assert!(store_download(b"bad".as_slice(), &dest, Some(hash)).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn signature_from_efuse_is_stable() {
