@@ -22,6 +22,9 @@ mod portal;
 mod ports;
 mod privs;
 mod recon;
+
+mod session;
+
 mod shell;
 mod signals;
 mod target;
