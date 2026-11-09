@@ -9,7 +9,7 @@ use infishark::{Device, hex};
 use sha2::{Digest, Sha256};
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 const APP_OFFSET: u32 = 0x10000;
@@ -113,22 +113,180 @@ pub(crate) fn write_local_image(opts: &Write) -> Result<WrittenImage> {
 }
 
 trait FlasherCommand {
-    fn status_on_stderr(&mut self) -> io::Result<ExitStatus>;
+    fn status_on_stderr(&mut self) -> std::result::Result<ExitStatus, FlasherCommandFailure>;
+}
+
+#[derive(Debug)]
+enum FlasherCommandFailure {
+    NotStarted(io::Error),
+    Started(io::Error),
+}
+
+impl FlasherCommandFailure {
+    fn attempt(&self) -> FlashAttempt {
+        match self {
+            Self::NotStarted(_) => FlashAttempt::NotStarted,
+            Self::Started(_) => FlashAttempt::Uncertain,
+        }
+    }
+}
+
+impl std::fmt::Display for FlasherCommandFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotStarted(error) | Self::Started(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for FlasherCommandFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotStarted(error) | Self::Started(error) => Some(error),
+        }
+    }
+}
+
+/// Own a started flasher until it has been reaped, including error paths.
+struct FlasherChild(Option<Child>);
+
+impl Drop for FlasherChild {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 impl FlasherCommand for Command {
-    fn status_on_stderr(&mut self) -> io::Result<ExitStatus> {
-        crate::signals::ensure_running()
-            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "cancelled"))?;
+    fn status_on_stderr(&mut self) -> std::result::Result<ExitStatus, FlasherCommandFailure> {
+        crate::signals::ensure_running().map_err(|_| {
+            FlasherCommandFailure::NotStarted(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "cancelled",
+            ))
+        })?;
         // Flasher progress belongs on stderr, leaving stdout available for JSON.
-        let mut child = self.stdout(Stdio::piped()).spawn()?;
-        let mut output = child.stdout.take().expect("stdout was piped");
-        if let Err(error) = io::copy(&mut output, &mut io::stderr().lock()) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
+        let process = self
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(FlasherCommandFailure::NotStarted)?;
+        let mut child = FlasherChild(Some(process));
+        let process = child.0.as_mut().expect("started flasher");
+        let mut output = process.stdout.take().expect("stdout was piped");
+        io::copy(&mut output, &mut io::stderr().lock()).map_err(FlasherCommandFailure::Started)?;
+        let status = process.wait().map_err(FlasherCommandFailure::Started)?;
+        child.0 = None;
+        Ok(status)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FlashState {
+    Ready,
+    Erased,
+    BootSelectionCleared,
+    PartsWritten(usize),
+    Flashed,
+}
+
+impl std::fmt::Display for FlashState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready => f.write_str("no flash operation confirmed"),
+            Self::Erased => f.write_str("full flash erase confirmed"),
+            Self::BootSelectionCleared => f.write_str("OTA boot selection cleared"),
+            Self::PartsWritten(n) => write!(f, "{n} image part(s) written"),
+            Self::Flashed => f.write_str("all image writes confirmed"),
         }
-        child.wait()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FlashStep {
+    Erase,
+    ClearBootSelection,
+    Write { parts: usize, total: usize },
+    Verify,
+}
+
+impl std::fmt::Display for FlashStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Erase => f.write_str("erase"),
+            Self::ClearBootSelection => f.write_str("OTA boot selection reset"),
+            Self::Write { parts, total } => write!(f, "image write ({parts}/{total} parts)"),
+            Self::Verify => f.write_str("post-flash verification"),
+        }
+    }
+}
+
+/// A failed child may have changed flash before its result was lost.
+#[derive(Clone, Copy, Debug)]
+struct FlashFailure {
+    step: FlashStep,
+    confirmed: FlashState,
+    attempt: FlashAttempt,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FlashAttempt {
+    NotStarted,
+    Uncertain,
+    WritesConfirmed,
+}
+
+impl std::fmt::Display for FlashFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.attempt {
+            FlashAttempt::NotStarted => write!(f, "flash stopped before {}; last confirmed state: {}; no further flash command started. Inspect the Nano before explicitly flashing again", self.step, self.confirmed),
+            FlashAttempt::Uncertain => write!(f, "flash outcome uncertain during {}; last confirmed state: {}; not retried. Keep the Nano connected and inspect its firmware before explicitly flashing again", self.step, self.confirmed),
+            FlashAttempt::WritesConfirmed => f.write_str("flash writes confirmed; post-flash verification incomplete. No flash retried; reconnect and run `infishark device info` before explicitly flashing again"),
+        }
+    }
+}
+
+impl std::error::Error for FlashFailure {}
+
+pub(crate) fn operation_context(error: &anyhow::Error) -> Option<String> {
+    error
+        .downcast_ref::<FlashFailure>()
+        .map(ToString::to_string)
+}
+
+struct FlashSession(FlashState);
+
+impl FlashSession {
+    fn run(&mut self, step: FlashStep, command: &mut Command) -> Result<()> {
+        crate::signals::ensure_running().context(FlashFailure {
+            step,
+            confirmed: self.0,
+            attempt: FlashAttempt::NotStarted,
+        })?;
+        let status = command.status_on_stderr().map_err(|error| {
+            let attempt = error.attempt();
+            anyhow::Error::new(error).context(FlashFailure {
+                step,
+                confirmed: self.0,
+                attempt,
+            })
+        })?;
+        if !status.success() {
+            return Err(anyhow::anyhow!("flasher failed ({status})")).context(FlashFailure {
+                step,
+                confirmed: self.0,
+                attempt: FlashAttempt::Uncertain,
+            });
+        }
+        self.0 = match step {
+            FlashStep::Erase => FlashState::Erased,
+            FlashStep::ClearBootSelection => FlashState::BootSelectionCleared,
+            FlashStep::Write { parts, total } if parts == total => FlashState::Flashed,
+            FlashStep::Write { parts, .. } => FlashState::PartsWritten(parts),
+            FlashStep::Verify => unreachable!("verification does not launch a flasher"),
+        };
+        Ok(())
     }
 }
 
@@ -277,15 +435,21 @@ pub fn install(opts: Install) -> Result<()> {
 
     flash_bin(&port, &dest, APP_OFFSET)?;
     eprintln!("waiting for the Nano to reboot...");
+    let verify = FlashFailure {
+        step: FlashStep::Verify,
+        confirmed: FlashState::Flashed,
+        attempt: FlashAttempt::WritesConfirmed,
+    };
     if !crate::signals::sleep_while_running(Duration::from_secs(3)) {
-        return Err(crate::signals::cancelled());
+        return Err(crate::signals::cancelled()).context(verify);
     }
-    let new_ver = wait_version(Some(&port), 12)?;
+    let new_ver = wait_version(Some(&port), 12).context(verify)?;
     if !fw::same(&new_ver, &tag) {
-        bail!(
+        return Err(anyhow::anyhow!(
             "device still reports {new_ver} after flashing {tag} \
 (the other OTA slot may still be selected)"
-        );
+        ))
+        .context(verify);
     }
     if opts.json {
         println!(
@@ -555,9 +719,11 @@ impl Flasher {
         erase_all: bool,
     ) -> Result<()> {
         let reset_slot = reset_otadata(erase_all, parts);
+        let mut session = FlashSession(FlashState::Ready);
         if erase_all {
-            let status = Command::new(bin)
-                .args([
+            session.run(
+                FlashStep::Erase,
+                Command::new(bin).args([
                     "erase-flash",
                     "--port",
                     port,
@@ -567,16 +733,13 @@ impl Flasher {
                     "--skip-update-check",
                     "--after",
                     "no-reset",
-                ])
-                .status_on_stderr()
-                .with_context(|| format!("running {}", bin.display()))?;
-            if !status.success() {
-                bail!("espflash erase-flash failed ({status})");
-            }
+                ]),
+            )?;
         } else if reset_slot {
             eprintln!("resetting OTA boot slot @ {OTADATA_OFFSET:#x}...");
-            let status = Command::new(bin)
-                .args([
+            session.run(
+                FlashStep::ClearBootSelection,
+                Command::new(bin).args([
                     "erase-region",
                     "--port",
                     port,
@@ -588,12 +751,8 @@ impl Flasher {
                     "no-reset",
                     &format!("{OTADATA_OFFSET:#x}"),
                     &format!("{OTADATA_SIZE:#x}"),
-                ])
-                .status_on_stderr()
-                .with_context(|| format!("running {}", bin.display()))?;
-            if !status.success() {
-                bail!("espflash erase-region (otadata) failed ({status})");
-            }
+                ]),
+            )?;
         }
         for (i, (offset, image)) in parts.iter().enumerate() {
             let last = i + 1 == parts.len();
@@ -603,27 +762,28 @@ impl Flasher {
                 "default-reset"
             };
             let after = if last { "hard-reset" } else { "no-reset" };
-            let status = Command::new(bin)
-                .args([
-                    "write-bin",
-                    "--port",
-                    port,
-                    "--chip",
-                    "esp32c3",
-                    "--non-interactive",
-                    "--skip-update-check",
-                    "--before",
-                    before,
-                    "--after",
-                    after,
-                    &format!("{offset:#x}"),
-                ])
-                .arg(image)
-                .status_on_stderr()
-                .with_context(|| format!("running {}", bin.display()))?;
-            if !status.success() {
-                bail!("espflash write-bin failed ({status})");
-            }
+            session.run(
+                FlashStep::Write {
+                    parts: i + 1,
+                    total: parts.len(),
+                },
+                Command::new(bin)
+                    .args([
+                        "write-bin",
+                        "--port",
+                        port,
+                        "--chip",
+                        "esp32c3",
+                        "--non-interactive",
+                        "--skip-update-check",
+                        "--before",
+                        before,
+                        "--after",
+                        after,
+                        &format!("{offset:#x}"),
+                    ])
+                    .arg(image),
+            )?;
         }
         Ok(())
     }
@@ -653,6 +813,7 @@ impl Flasher {
             "--after".into(),
             "hard_reset".into(),
         ]);
+        let mut session = FlashSession(FlashState::Ready);
         if reset_otadata(erase_all, parts) {
             let mut c = Command::new(&prefix[0]);
             c.args(&prefix[1..]);
@@ -661,12 +822,7 @@ impl Flasher {
                 &format!("{OTADATA_OFFSET:#x}"),
                 &format!("{OTADATA_SIZE:#x}"),
             ]);
-            let status = c
-                .status_on_stderr()
-                .context("running esptool erase_region")?;
-            if !status.success() {
-                bail!("esptool erase_region (otadata) failed ({status})");
-            }
+            session.run(FlashStep::ClearBootSelection, &mut c)?;
         }
         let mut c = Command::new(&prefix[0]);
         c.args(&prefix[1..]);
@@ -678,10 +834,13 @@ impl Flasher {
             c.arg(format!("{offset:#x}"));
             c.arg(image);
         }
-        let status = c.status_on_stderr().context("running esptool")?;
-        if !status.success() {
-            bail!("esptool failed ({status})");
-        }
+        session.run(
+            FlashStep::Write {
+                parts: parts.len(),
+                total: parts.len(),
+            },
+            &mut c,
+        )?;
         Ok(())
     }
 }

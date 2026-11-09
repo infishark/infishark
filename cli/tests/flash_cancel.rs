@@ -146,3 +146,58 @@ fn cancel_after_ota_erase_does_not_write_the_image() {
     assert_eq!(output.status.code(), Some(130));
     assert_eq!(std::fs::read_to_string(marker).unwrap().lines().count(), 1);
 }
+
+#[test]
+fn failed_image_write_reports_uncertainty_without_retrying() {
+    let fixture = Fixture::new();
+    let image = fixture.0.join("firmware.bin");
+    std::fs::write(&image, b"synthetic firmware").unwrap();
+    let output = fixture
+        .command("echo called >> \"$INFISHARK_FLASH_TEST_MARKER\"\ncase \"$1\" in write-bin) exit 9;; esac")
+        .args(["flash", "write"])
+        .arg(image)
+        .arg("--yes")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("flash outcome uncertain"), "{error}");
+    assert!(error.contains("OTA boot selection cleared"), "{error}");
+    assert!(error.contains("not retried"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.0.join("flasher-calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn failed_write_spawn_reports_no_attempt_after_confirmed_ota_erase() {
+    let fixture = Fixture::new();
+    let image = fixture.0.join("firmware.bin");
+    std::fs::write(&image, b"synthetic firmware").unwrap();
+    let output = fixture
+        .command("echo called >> \"$INFISHARK_FLASH_TEST_MARKER\"\ncase \"$1\" in erase-region) rm -- \"$0\";; esac")
+        .args(["flash", "write"])
+        .arg(image)
+        .arg("--yes")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains("flash stopped before image write"),
+        "{error}"
+    );
+    assert!(error.contains("OTA boot selection cleared"), "{error}");
+    assert!(!error.contains("outcome uncertain"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.0.join("flasher-calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
