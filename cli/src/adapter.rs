@@ -164,8 +164,10 @@ mod tests {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io::{Read, Write};
-    use std::os::fd::FromRawFd;
     use std::sync::atomic::Ordering;
+
+    use std::os::fd::AsRawFd;
+
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -351,6 +353,9 @@ mod linux {
 
     const IFF_TUN: libc::c_short = 0x0001;
     const IFF_NO_PI: libc::c_short = 0x1000;
+
+    const IFF_TUN_EXCL: libc::c_short = 0x8000u16 as libc::c_short;
+
     const TUNSETIFF: libc::c_ulong = 0x400454ca; // _IOW('T', 202, int)
 
     #[repr(C)]
@@ -363,32 +368,50 @@ mod linux {
     /// Create a tun interface. Non-persistent, so closing the fd (at exit) also
     /// removes the interface and its addresses/routes.
     fn open_tun(name: &str) -> Result<(std::fs::File, String)> {
+        open_tun_with(
+            name,
+            || {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/net/tun")
+            },
+            |file, req| {
+                if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF, req) } < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    }
+
+
+    fn open_tun_with(
+        name: &str,
+        open: impl FnOnce() -> std::io::Result<std::fs::File>,
+        attach: impl FnOnce(&std::fs::File, &mut IfReq) -> std::io::Result<()>,
+    ) -> Result<(std::fs::File, String)> {
         if name.len() >= libc::IFNAMSIZ {
             bail!("interface name '{name}' too long");
         }
-        let fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("opening /dev/net/tun (needs root / CAP_NET_ADMIN)");
-        }
+        let file = open().context("opening /dev/net/tun (needs root / CAP_NET_ADMIN)")?;
         let mut req: IfReq = unsafe { std::mem::zeroed() };
         for (dst, &b) in req.name.iter_mut().zip(name.as_bytes()) {
             *dst = b as libc::c_char;
         }
-        req.flags = IFF_TUN | IFF_NO_PI;
-        let rc = unsafe { libc::ioctl(fd, TUNSETIFF, &mut req) };
-        if rc < 0 {
-            let e = std::io::Error::last_os_error();
-            unsafe { libc::close(fd) };
-            return Err(e).with_context(|| format!("TUNSETIFF on {name}"));
-        }
+        // Atomically refuse an existing named interface; a prior existence
+        // check alone could race another process creating it.
+        req.flags = IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL;
+        attach(&file, &mut req).with_context(|| {
+            format!("creating new TUN interface {name}; existing interfaces are not reused")
+        })?;
         let actual: String = req
             .name
             .iter()
             .take_while(|&&c| c != 0)
             .map(|&c| c as u8 as char)
             .collect();
-        let file = unsafe { std::fs::File::from_raw_fd(fd) };
         Ok((file, actual))
     }
 
@@ -507,4 +530,41 @@ mod linux {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    mod cleanup_tests {
+        use super::*;
+
+
+        #[test]
+        fn existing_tun_is_rejected_without_attaching_or_reconfiguring_it() {
+            let mut reused = false;
+            let result = open_tun_with(
+                "existing-tun",
+                || std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")),
+                |_, request| {
+                    // Model TUNSETIFF's exclusive-create contract at the
+                    // ioctl boundary without opening a real TUN device.
+                    if request.flags & IFF_TUN_EXCL != 0 {
+                        return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+                    }
+                    reused = true;
+                    Ok(())
+                },
+            );
+            assert!(!reused);
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("existing interfaces are not reused")
+            );
+        }
+
+
+
+
+
+    }
+
 }
