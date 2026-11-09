@@ -992,15 +992,6 @@ fn resolve_start(target: &str, bin: Option<&Path>, local: bool) -> Result<StartS
 }
 
 #[derive(Debug)]
-struct PreparedStart {
-    bin: PathBuf,
-    _download: Option<DownloadedFirmware>,
-    firmware: Option<Firmware>,
-    api: Option<Api>,
-}
-
-
-#[derive(Debug)]
 enum PreparedImage {
     Local(PathBuf),
     Downloaded {
@@ -1008,7 +999,6 @@ enum PreparedImage {
         firmware: Firmware,
     },
 }
-
 
 impl PreparedImage {
     fn path(&self) -> &Path {
@@ -1026,23 +1016,41 @@ impl PreparedImage {
     }
 }
 
-fn prepare_start(spec: &StartSpec, local: bool, opts: &ApiOpts) -> Result<PreparedStart> {
-    let api = if local {
-        None
-    } else {
-        Some(Api::authorized(opts)?)
-    };
-    if let Some(api) = &api {
-        api.require_token()?;
+#[derive(Debug)]
+enum PreparedStart {
+    Local { bin: PathBuf },
+    Backend { image: PreparedImage, api: Api },
+}
+
+impl PreparedStart {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Local { bin } => bin,
+            Self::Backend { image, .. } => image.path(),
+        }
     }
-    let mut firmware = None;
-    let mut download = None;
-    let bin = match &spec.bin {
-        Some(path) => path.clone(),
+
+    fn firmware(&self) -> Option<&Firmware> {
+        match self {
+            Self::Local { .. } => None,
+            Self::Backend { image, .. } => image.firmware(),
+        }
+    }
+}
+
+fn prepare_start(spec: &StartSpec, local: bool, opts: &ApiOpts) -> Result<PreparedStart> {
+    if local {
+        let bin = spec
+            .bin
+            .clone()
+            .context("local CTF start requires an image")?;
+        flash::require_bin(&bin)?;
+        return Ok(PreparedStart::Local { bin });
+    }
+    let api = Api::authorized(opts)?;
+    let image = match &spec.bin {
+        Some(path) => PreparedImage::Local(path.clone()),
         None => {
-            let api = api
-                .as_ref()
-                .context("firmware grant requires the CTF server")?;
             let slug = spec.slug.as_deref().context("missing challenge slug")?;
             let grant = api.firmware_grant(slug)?;
             // Recheck expiry immediately before the artifact request.
@@ -1056,21 +1064,16 @@ fn prepare_start(spec: &StartSpec, local: bool, opts: &ApiOpts) -> Result<Prepar
             } else {
                 download_firmware(&grant.firmware)?
             };
-            let path = image.bin.clone();
-            download = Some(image);
-            firmware = Some(grant.into_report());
             log::ok("firmware size and SHA-256 verified");
-            path
+            PreparedImage::Downloaded {
+                image,
+                firmware: grant.into_report(),
+            }
         }
     };
-    flash::require_bin(&bin)?;
-    // Issuance must wait for the active post-flash boot key, not the old image.
-    Ok(PreparedStart {
-        bin,
-        _download: download,
-        firmware,
-        api,
-    })
+    flash::require_bin(image.path())?;
+    // Backend issuance is only available after the active boot identity is bound.
+    Ok(PreparedStart::Backend { image, api })
 }
 
 pub fn gen_flag() -> String {
@@ -1234,13 +1237,11 @@ fn box_hello(hello: &serde_json::Value, requested: Option<&str>) -> Result<BoxHe
     })
 }
 
-
 trait CtfDevice {
     fn hello(&mut self) -> infishark::Result<serde_json::Value>;
     fn load(&mut self, load: &serde_json::Value) -> infishark::Result<serde_json::Value>;
     fn reset(&mut self) -> infishark::Result<serde_json::Value>;
 }
-
 
 impl CtfDevice for Device {
     fn hello(&mut self) -> infishark::Result<serde_json::Value> {
@@ -1261,16 +1262,6 @@ fn read_box_hello(dev: &mut impl CtfDevice, requested: Option<&str>) -> Result<B
     box_hello(&hello, requested)
 }
 
-fn send_load(dev: &mut Device, load: &serde_json::Value) -> Result<()> {
-    let resp = dev
-        .ctf_load(load)
-        .map_err(|e| device_error(e, "CTF LOAD failed; not retried"))?;
-    if resp.get("ok") != Some(&serde_json::Value::Bool(true)) {
-        bail!("device rejected CTF load");
-    }
-    Ok(())
-}
-
 fn check_load_identity(before: &BoxHello, after: &BoxHello) -> Result<()> {
     if after.key != before.key {
         bail!("CTF boot key changed before LOAD");
@@ -1280,39 +1271,6 @@ fn check_load_identity(before: &BoxHello, after: &BoxHello) -> Result<()> {
     }
     Ok(())
 }
-
-fn recheck_load_identity(dev: &mut Device, before: &BoxHello) -> Result<()> {
-    // No requested assertion here: its pre-issue error claims no issuance.
-    let after = read_box_hello(dev, None)?;
-    check_load_identity(before, &after)
-}
-
-fn provision_local(dev: &mut Device, hello: &BoxHello, flag: &str) -> Result<()> {
-    let load = seal(&hello.key, &hello.slug, flag.as_bytes())?;
-    recheck_load_identity(dev, hello).context(
-        "CTF identity recheck after local sealing failed; no LOAD sent; restart local provisioning",
-    )?;
-    send_load(dev, &load_json(&load))
-}
-
-fn provision_issued(dev: &mut Device, api: &Api, hello: &BoxHello) -> Result<bool> {
-    let slug = &hello.slug;
-    log::info(format!("issuing {slug}"));
-    let body = api.issue(slug, &hello.key)?;
-    ensure_running()?;
-    // The API round trip may span a reboot or an image/identity change.
-    // Check both bindings again before relaying, without retry or re-encryption.
-    recheck_load_identity(dev, hello)
-        .context("CTF identity recheck after API response failed; no LOAD sent; API may already have issued a flag; reconnect and run infishark ctf load")?;
-    // Do not decrypt, re-encrypt or retry: only the active box has the boot secret.
-    send_load(dev, &serde_json::to_value(&body.load)?)?;
-    log::ok(format!(
-        "loaded {slug}{}",
-        if body.reused { " (reused)" } else { "" }
-    ));
-    Ok(body.reused)
-}
-
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ProvisionOutcome {
@@ -1325,7 +1283,6 @@ enum ProvisionOutcome {
     ResetAcknowledged,
 }
 
-
 #[derive(Clone, Copy, Debug)]
 enum ProvisionPhase {
     PostFlashBoot,
@@ -1337,7 +1294,6 @@ enum ProvisionPhase {
     Reset,
     ResetReturn,
 }
-
 
 impl std::fmt::Display for ProvisionPhase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1354,13 +1310,11 @@ impl std::fmt::Display for ProvisionPhase {
     }
 }
 
-
 #[derive(Clone, Copy, Debug)]
 struct ProvisionFailure {
     phase: ProvisionPhase,
     outcome: ProvisionOutcome,
 }
-
 
 impl std::fmt::Display for ProvisionFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1391,9 +1345,7 @@ impl std::fmt::Display for ProvisionFailure {
     }
 }
 
-
 impl std::error::Error for ProvisionFailure {}
-
 
 pub(crate) fn operation_context(error: &anyhow::Error) -> Option<String> {
     error
@@ -1401,13 +1353,11 @@ pub(crate) fn operation_context(error: &anyhow::Error) -> Option<String> {
         .map(ToString::to_string)
 }
 
-
 /// HELLO is captured only from the active connection, after any flash/reboot.
 struct BoundBox<'a, D: CtfDevice> {
     device: &'a mut D,
     identity: BoxHello,
 }
-
 
 impl<'a, D: CtfDevice> BoundBox<'a, D> {
     fn identify(device: &'a mut D, requested: Option<&str>) -> Result<Self> {
@@ -1437,12 +1387,11 @@ impl<'a, D: CtfDevice> BoundBox<'a, D> {
     }
 }
 
-
+// Local secrets stay out of Debug and success JSON.
 enum LoadOrigin {
     Local(String),
     Issued { reused: bool },
 }
-
 
 struct PendingLoad<'a, D: CtfDevice> {
     bound: BoundBox<'a, D>,
@@ -1450,12 +1399,10 @@ struct PendingLoad<'a, D: CtfDevice> {
     origin: LoadOrigin,
 }
 
-
 struct LoadedBox {
     slug: String,
     origin: LoadOrigin,
 }
-
 
 impl<D: CtfDevice> PendingLoad<'_, D> {
     fn load(self) -> Result<LoadedBox> {
@@ -1654,7 +1601,7 @@ pub fn start(opts: Start) -> Result<()> {
     if !opts.yes && !opts.json && std::io::stdin().is_terminal() {
         let line = ui::prompt_line(&format!(
             "flash {} and start CTF? [y/N] ",
-            prepared.bin.display()
+            prepared.path().display()
         ))?;
         match line.trim() {
             "y" | "Y" | "yes" => {}
@@ -1663,37 +1610,52 @@ pub fn start(opts: Start) -> Result<()> {
     }
     ensure_running()?;
     let written = flash::write_local_image(&flash::Write {
-        bin: prepared.bin.clone(),
+        bin: prepared.path().to_path_buf(),
         offset: None,
         yes: true,
         json: opts.json,
         port: opts.port.clone(),
     })?;
     log::info("waiting for the box");
-    if !signals::sleep_while_running(Duration::from_secs(3)) {
-        return Err(signals::cancelled());
-    }
-    let mut dev = wait_box(Some(&written.port), opts.timeout_ms)?;
-    // This must be post-flash, including explicit .bin and --local starts.
-    let hello = read_box_hello(&mut dev, spec.slug.as_deref())?;
-    let (local_flag, reused) = if let Some(api) = &prepared.api {
-        (None, Some(provision_issued(&mut dev, api, &hello)?))
-    } else {
-        let flag = gen_flag();
-        provision_local(&mut dev, &hello, &flag)?;
-        (Some(flag), None)
+    let flashed = ProvisionFailure {
+        phase: ProvisionPhase::PostFlashBoot,
+        outcome: ProvisionOutcome::Flashed,
     };
+    if !signals::sleep_while_running(Duration::from_secs(3)) {
+        return Err(signals::cancelled()).context(flashed);
+    }
+    let mut dev = wait_box(Some(&written.port), opts.timeout_ms).context(flashed)?;
+    let bound = BoundBox::identify(&mut dev, spec.slug.as_deref()).context(ProvisionFailure {
+        phase: ProvisionPhase::PostFlashHello,
+        outcome: ProvisionOutcome::Flashed,
+    })?;
+    let pending = match &prepared {
+        PreparedStart::Backend { api, .. } => bound.issue(api)?,
+        PreparedStart::Local { .. } => bound.local(gen_flag())?,
+    };
+    let loaded = pending.load()?;
     drop(dev);
+    let (local_flag, reused) = match loaded.origin {
+        LoadOrigin::Local(flag) => (Some(flag), None),
+        LoadOrigin::Issued { reused } => {
+            log::ok(format!(
+                "loaded {}{}",
+                loaded.slug,
+                if reused { " (reused)" } else { "" }
+            ));
+            (None, Some(reused))
+        }
+    };
     if opts.json {
         println!(
             "{}",
             serde_json::json!({
                 "ok": true,
                 "loaded": true,
-                "challenge": hello.slug,
+                "challenge": loaded.slug,
                 "reused": reused,
                 "local": local,
-                "firmware": prepared.firmware,
+                "firmware": prepared.firmware(),
             })
         );
         return Ok(());
@@ -1749,12 +1711,10 @@ fn check_reset_return(before: &BoxHello, kept: bool, hello: &serde_json::Value) 
     Ok(())
 }
 
-
 struct ResetAcknowledged {
     before: BoxHello,
     kept: bool,
 }
-
 
 fn request_reset(device: &mut impl CtfDevice) -> Result<ResetAcknowledged> {
     let hello = device
@@ -1783,28 +1743,31 @@ pub fn reset(json: bool, port: Option<&str>, timeout_ms: u64) -> Result<()> {
     if identity.mode != "ctf" {
         bail!("ctf reset requires challenge firmware");
     }
-    let hello = dev
-        .ctf_hello()
-        .map_err(|e| device_error(e, REFLASH_REQUIRED))?;
-    let (before, ready) = reset_hello(&hello)?;
-    let body = dev
-        .ctf_reset()
-        .map_err(|e| device_error(e, "ctf reset acknowledgement failed; reset was not retried (malformed response header/JSON or lost acknowledgement)"))?;
-    let kept = reset_ack(&body, ready)?;
+    let acknowledged = request_reset(&mut dev)?;
+    let kept = acknowledged.kept;
     let path = dev.port().to_string();
     drop(dev);
     log::info("waiting for the reset box");
+    let verify = ProvisionFailure {
+        phase: ProvisionPhase::ResetReturn,
+        outcome: ProvisionOutcome::ResetAcknowledged,
+    };
     if !signals::sleep_while_running(Duration::from_millis(500)) {
-        return Err(signals::cancelled());
+        return Err(signals::cancelled()).context(verify);
     }
-    let mut dev = wait_box(Some(&path), timeout_ms)?;
-    if dev.firmware_identity()?.serial != identity.serial {
-        bail!("a different Nano returned after reset");
+    let mut dev = wait_box(Some(&path), timeout_ms).context(verify)?;
+    let returned = dev
+        .firmware_identity()
+        .map_err(|e| device_error(e, "could not read returned Nano identity"))
+        .context(verify)?;
+    if returned.serial != identity.serial {
+        return Err(anyhow::anyhow!("a different Nano returned after reset")).context(verify);
     }
     let hello = dev
-        .ctf_hello()
-        .map_err(|e| device_error(e, REFLASH_REQUIRED))?;
-    check_reset_return(&before, kept, &hello)?;
+        .hello()
+        .map_err(|e| device_error(e, REFLASH_REQUIRED))
+        .context(verify)?;
+    check_reset_return(&acknowledged.before, kept, &hello).context(verify)?;
     if json {
         println!(
             "{}",
@@ -1826,12 +1789,20 @@ pub fn load(opts: LoadOpts) -> Result<()> {
     }
     log::info("waiting for the box");
     let mut dev = wait_box(opts.port.as_deref(), opts.timeout_ms)?;
-    let hello = read_box_hello(&mut dev, opts.slug.as_deref())?;
+    let bound = BoundBox::identify(&mut dev, opts.slug.as_deref())?;
     let api = Api::authorized(&opts.api)?;
-    let reused = provision_issued(&mut dev, &api, &hello)?;
+    let loaded = bound.issue(&api)?.load()?;
+    let LoadOrigin::Issued { reused } = loaded.origin else {
+        unreachable!("backend load")
+    };
     drop(dev);
+    log::ok(format!(
+        "loaded {}{}",
+        loaded.slug,
+        if reused { " (reused)" } else { "" }
+    ));
     if opts.json {
-        println!("{}", load_report(&hello.slug, reused));
+        println!("{}", load_report(&loaded.slug, reused));
         return Ok(());
     }
     log::ok("box is up");

@@ -248,10 +248,10 @@ fn preparation_verifies_firmware_with_authorized_grant_before_issue() {
     });
     let spec = resolve_start("gate", None, false).unwrap();
     let prepared = prepare_start(&spec, false, &opts(base)).unwrap();
-    assert_eq!(std::fs::read(&prepared.bin).unwrap(), IMAGE);
-    assert_eq!(prepared.firmware.as_ref().unwrap().version, 2);
-    assert!(prepared.api.is_some());
-    let path = prepared.bin.clone();
+    assert_eq!(std::fs::read(prepared.path()).unwrap(), IMAGE);
+    assert_eq!(prepared.firmware().unwrap().version, 2);
+    assert!(matches!(prepared, PreparedStart::Backend { .. }));
+    let path = prepared.path().to_path_buf();
     drop(prepared);
     assert!(!path.exists());
     let requests = worker.join().unwrap();
@@ -903,12 +903,10 @@ fn explicit_images_still_require_membership_for_backend_issuance() {
         )]
     });
     let prepared = prepare_start(&spec, false, &opts(base)).unwrap();
-    let error = prepared
-        .api
-        .as_ref()
-        .unwrap()
-        .issue("gate", &[9; 32])
-        .unwrap_err();
+    let PreparedStart::Backend { api, .. } = &prepared else {
+        panic!("backend start")
+    };
+    let error = api.issue("gate", &[9; 32]).unwrap_err();
     assert_eq!(error.to_string(), "CTF issue requires an active membership");
     assert_safe_error(error);
     let requests = worker.join().unwrap();
@@ -1015,10 +1013,16 @@ fn local_override_skips_grants_and_local_mode_skips_api() {
     let spec = resolve_start("gate", Some(&file.bin), false).unwrap();
     // An unreachable API proves preparation of an override makes no requests.
     let prepared = prepare_start(&spec, false, &opts("http://127.0.0.1:1".into())).unwrap();
-    assert_eq!(prepared.bin, file.bin);
-    assert!(prepared._download.is_none());
-    assert!(prepared.firmware.is_none());
-    assert!(prepared.api.is_some());
+    assert_eq!(prepared.path(), file.bin);
+    assert!(matches!(
+        &prepared,
+        PreparedStart::Backend {
+            image: PreparedImage::Local(_),
+            ..
+        }
+    ));
+    assert!(prepared.firmware().is_none());
+    assert!(matches!(prepared, PreparedStart::Backend { .. }));
     let local = prepare_start(
         &spec,
         true,
@@ -1029,8 +1033,8 @@ fn local_override_skips_grants_and_local_mode_skips_api() {
         },
     )
     .unwrap();
-    assert_eq!(local.bin, file.bin);
-    assert!(local.api.is_none());
+    assert_eq!(local.path(), file.bin);
+    assert!(matches!(local, PreparedStart::Local { .. }));
     assert!(file.bin.exists());
 }
 
@@ -1268,9 +1272,11 @@ fn api_does_not_follow_redirects_with_player_identity() {
         token: Some("player-secret".into()),
         user: "alice".into(),
     };
+    let error = api.issue("gate", &[9; 32]).unwrap_err();
+    assert!(format!("{error:#}").contains("CTF issue HTTP 307"));
     assert_eq!(
-        api.issue("gate", &[9; 32]).unwrap_err().to_string(),
-        "CTF issue HTTP 307"
+        error.downcast_ref::<ProvisionFailure>().unwrap().outcome,
+        ProvisionOutcome::IssueUncertain
     );
     assert_eq!(worker.join().unwrap().len(), 1);
 }
