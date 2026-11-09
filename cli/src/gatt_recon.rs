@@ -200,7 +200,7 @@ fn prepare(cli: &crate::Cli, dev: &mut infishark::Device) -> Result<Prepared> {
         Err(e) => return Err(e.into()),
     };
     let rows = ui::gatt_rows(&services);
-    *crate::LAST_GATT.lock().unwrap() = rows.clone();
+    crate::session::tables().gatt.replace(rows.clone());
 
     still_running()?;
     let (link, link_supported) = match dev.gatt_link() {

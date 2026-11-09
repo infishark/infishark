@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -69,25 +69,78 @@ fn port_exists(name: &str) -> bool {
 struct Listen {
     dev: Arc<Mutex<Device>>,
     port: String,
-    stop: Arc<AtomicBool>,
-    // Pause listener reads while a command owns the port.
-    pause: Arc<AtomicBool>,
+    generation: u64,
+    control: Arc<ListenerControl>,
     thread: Option<JoinHandle<std::result::Result<(), String>>>,
     views: Arc<Mutex<NotificationViews>>,
 }
 
-struct Unpause(Arc<AtomicBool>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum ReadOwner {
+    Listener,
+    Command,
+    Stopping,
+    Finished,
+}
 
-impl Drop for Unpause {
+struct ListenerControl(AtomicU8);
+
+impl ListenerControl {
+    fn new() -> Self {
+        Self(AtomicU8::new(ReadOwner::Listener as u8))
+    }
+    fn owner(&self) -> ReadOwner {
+        match self.0.load(Ordering::Acquire) {
+            0 => ReadOwner::Listener,
+            1 => ReadOwner::Command,
+            2 => ReadOwner::Stopping,
+            _ => ReadOwner::Finished,
+        }
+    }
+    fn command(self: &Arc<Self>) -> Result<CommandLease> {
+        self.0
+            .compare_exchange(
+                ReadOwner::Listener as u8,
+                ReadOwner::Command as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| anyhow!("notification listener is stopping or already leased"))?;
+        Ok(CommandLease(Arc::clone(self)))
+    }
+    fn stop(&self) {
+        self.0.store(ReadOwner::Stopping as u8, Ordering::Release);
+    }
+}
+
+struct CommandLease(Arc<ListenerControl>);
+
+impl Drop for CommandLease {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        // A command finishing after stop must never restart the worker.
+        let _ = self.0.0.compare_exchange(
+            ReadOwner::Command as u8,
+            ReadOwner::Listener as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+struct FinishedReader(Arc<ListenerControl>);
+
+impl Drop for FinishedReader {
+    fn drop(&mut self) {
+        self.0.0.store(ReadOwner::Finished as u8, Ordering::Release);
     }
 }
 
 struct Shell {
+    #[cfg(test)]
+    _test_scope: Option<std::sync::MutexGuard<'static, ()>>,
     devices: Vec<PortEntry>,
     selected: Option<String>,
-    peripheral: Option<&'static str>,
     listen: Option<Listen>,
     account_status: Option<crate::ctf_account::StartupCheck>,
     // Queued by the listen thread. The shell owns the prompt and prints these.
@@ -99,9 +152,10 @@ impl Shell {
     fn new() -> Self {
         let (notes_tx, notes_rx) = sync_channel(64);
         let mut sh = Shell {
+            #[cfg(test)]
+            _test_scope: None,
             devices: vec![],
             selected: None,
-            peripheral: None,
             listen: None,
             account_status: None,
             notes_tx,
@@ -125,15 +179,25 @@ impl Shell {
     }
 
     fn label(&self) -> String {
-        let base = match &self.selected {
+        let port = self
+            .listen
+            .as_ref()
+            .map(|listen| listen.port.as_str())
+            .or(self.selected.as_deref());
+        let base = match port {
             None => "infishark".to_string(),
             Some(p) => match self.index_of(p) {
                 Some(i) => format!("nano{i}"),
                 None => "nano".to_string(),
             },
         };
-        match self.peripheral {
-            Some(p) => format!("{base} ({p})"),
+        let task = if self.listen.is_some() {
+            Some("gatt")
+        } else {
+            crate::session::tables().task_label(self.selected.as_deref())
+        };
+        match task {
+            Some(task) => format!("{base} ({task})"),
             None => base,
         }
     }
@@ -289,27 +353,14 @@ impl Shell {
             if self.selected.as_deref() != Some(&port) {
                 self.stop_listen_for("switching devices");
                 self.selected = Some(port);
+                crate::session::bind(self.selected.as_deref());
             }
         } else if self.index_of(arg).is_some() || port_exists(arg) {
             self.stop_listen_for("switching devices");
             self.selected = Some(arg.to_string());
+            crate::session::bind(self.selected.as_deref());
         } else {
             crate::log::err(format!("no such device '{arg}' (try 'ports' or 'select')"));
-        }
-    }
-
-    // Track the fire-and-forget peripheral so the prompt can show it.
-    fn track_peripheral(&mut self, path: &[String]) {
-        match path
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .as_slice()
-        {
-            ["ble", "adv"] => self.peripheral = Some("adv"),
-            ["ble", "gatt", "subscribe"] => self.peripheral = Some("gatt"),
-            ["ble", "gatt", "disconnect"] | ["ble", "stop"] => self.peripheral = None,
-            _ => {}
         }
     }
 
@@ -359,6 +410,14 @@ impl Shell {
                 if cli.port.is_none() {
                     cli.port = self.selected.clone();
                 }
+                if self
+                    .listen
+                    .as_ref()
+                    .is_some_and(|listen| cli.port.as_deref() != Some(listen.port.as_str()))
+                {
+                    self.stop_listen_for("switching devices");
+                }
+                crate::session::bind(cli.port.as_deref());
                 if let Some(command) = &cli.command {
                     if matches!(
                         command,
@@ -377,21 +436,28 @@ impl Shell {
                             action: BleCmd::Gatt { action },
                         } => self.gatt_cmd(&cli, db, action),
                         CliCommand::Ir {
-                            action: crate::IrCmd::Save { .. },
+                            action: crate::IrCmd::Save { .. } | crate::IrCmd::Show { .. },
                         } => dispatch(&cli, command),
+                        CliCommand::Wifi {
+                            action: crate::WifiCmd::List { .. } | crate::WifiCmd::Show { .. },
+                            ..
+                        } if crate::session::tables().wifi.is_loaded() => dispatch(&cli, command),
                         CliCommand::Ble {
                             action: BleCmd::Show { .. } | BleCmd::List,
                             ..
-                        } if !crate::LAST_BLE.lock().unwrap().is_empty() => dispatch(&cli, command),
+                        } if crate::session::tables().ble.is_loaded() => dispatch(&cli, command),
                         _ => {
                             self.stop_listen_for("running another device command");
                             dispatch(&cli, command)
                         }
                     };
+                    if self.selected.is_none() {
+                        self.selected = crate::session::tables().port().map(str::to_string);
+                    }
                     match result {
-                        Ok(()) => self.track_peripheral(&path),
+                        Ok(()) => {}
                         Err(e) if crate::signals::is_cancel(&e) => {
-                            let _ = writeln!(std::io::stderr());
+                            crate::report_cancel(cli.json, &e);
                         }
                         Err(e) => crate::log::err(format!("{e:#}")),
                     }
@@ -450,6 +516,14 @@ impl Shell {
     }
 
     fn gatt_cmd(&mut self, cli: &Cli, db: &DbOpts, action: &GattCmd) -> Result<()> {
+        crate::session::bind(cli.port.as_deref());
+        if self
+            .listen
+            .as_ref()
+            .is_some_and(|listen| listen.generation != crate::session::tables().generation)
+        {
+            self.stop_listen_for("the GATT connection changed");
+        }
         if let (Some(listen), Some(port)) = (&self.listen, cli.port.as_deref()) {
             if listen.port != port {
                 self.stop_listen_for("switching devices");
@@ -545,22 +619,22 @@ impl Shell {
         }
         let mut dev = cli.open(cli.timeout_ms.max(12_000))?;
         let port = dev.port().to_string();
+        self.selected = Some(port.clone());
+        let generation = crate::session::tables().generation;
         dev.set_read_timeout(Duration::from_millis(LISTEN_MS))?;
         let dev = Arc::new(Mutex::new(dev));
-        let stop = Arc::new(AtomicBool::new(false));
-        let pause = Arc::new(AtomicBool::new(false));
+        let control = Arc::new(ListenerControl::new());
         let d2 = Arc::clone(&dev);
-        let s2 = Arc::clone(&stop);
-        let p2 = Arc::clone(&pause);
+        let c2 = Arc::clone(&control);
         let tx = self.notes_tx.clone();
         let views = Arc::new(Mutex::new(NotificationViews::default()));
         let v2 = Arc::clone(&views);
-        let thread = std::thread::spawn(move || listen_loop(d2, s2, p2, tx, v2));
+        let thread = std::thread::spawn(move || listen_loop(d2, c2, generation, tx, v2));
         self.listen = Some(Listen {
             dev,
             port,
-            stop,
-            pause,
+            generation,
+            control,
             thread: Some(thread),
             views,
         });
@@ -599,8 +673,7 @@ impl Shell {
             .as_ref()
             .ok_or_else(|| anyhow!("not listening"))?;
         // Unlock the device before clearing pause, or the listener can steal the port.
-        listen.pause.store(true, Ordering::SeqCst);
-        let _unpause = Unpause(Arc::clone(&listen.pause));
+        let _lease = listen.control.command()?;
         let mut dev = listen
             .dev
             .lock()
@@ -610,6 +683,9 @@ impl Shell {
         let _ = dev.set_read_timeout(Duration::from_millis(1));
         // Drain queued notifications until quiet so a stream cannot hold the prompt.
         for _ in 0..32 {
+            if listen.generation != crate::session::tables().generation {
+                break;
+            }
             match dev.poll_notification() {
                 Ok(Some(n)) => println!("{}", listen.views.lock().unwrap().line(&n)),
                 Err(infishark::Error::Json(e)) => {
@@ -627,7 +703,7 @@ impl Shell {
         let Some(mut l) = self.listen.take() else {
             return;
         };
-        l.stop.store(true, Ordering::Relaxed);
+        l.control.stop();
         if let Some(t) = l.thread.take() {
             let _ = t.join();
         }
@@ -635,9 +711,6 @@ impl Shell {
         // device can announce itself, so they cannot appear to come from it.
         while let Ok(line) = self.notes_rx.try_recv() {
             println!("{line}");
-        }
-        if self.peripheral == Some("gatt") {
-            self.peripheral = None;
         }
     }
 
@@ -658,10 +731,13 @@ impl Shell {
         }
         let mut listen = self.listen.take().unwrap();
         let result = listen.thread.take().unwrap().join();
-        if self.peripheral == Some("gatt") {
-            self.peripheral = None;
+        let mut session = crate::session::tables();
+        if session.generation == listen.generation {
+            session.connection_changed();
+            session.gatt_phase = crate::session::GattPhase::Uncertain;
+            session.task = crate::session::TaskPhase::Uncertain(crate::session::RemoteTask::Gatt);
         }
-        crate::LAST_GATT.lock().unwrap().clear();
+        drop(session);
         match result {
             Ok(Ok(())) => None,
             Ok(Err(message)) => Some(message),
@@ -828,14 +904,15 @@ fn brief_uuid(uuid: &str) -> String {
 
 fn listen_loop(
     dev: Arc<Mutex<Device>>,
-    stop: Arc<AtomicBool>,
-    pause: Arc<AtomicBool>,
+    control: Arc<ListenerControl>,
+    generation: u64,
     tx: SyncSender<String>,
     views: Arc<Mutex<NotificationViews>>,
 ) -> std::result::Result<(), String> {
+    let _finished = FinishedReader(Arc::clone(&control));
     let mut watch = crate::gatt_watch::GattWatch::new();
-    while !stop.load(Ordering::Relaxed) {
-        if pause.load(Ordering::Acquire) {
+    while matches!(control.owner(), ReadOwner::Listener | ReadOwner::Command) {
+        if control.owner() == ReadOwner::Command {
             std::thread::sleep(Duration::from_millis(2));
             continue;
         }
@@ -844,9 +921,14 @@ fn listen_loop(
                 .lock()
                 .map_err(|_| "notification listener stopped: device lock poisoned".to_string())?;
             // Recheck after the lock so a command is not stuck behind another read.
-            if pause.load(Ordering::Acquire) || stop.load(Ordering::Relaxed) {
+            if control.owner() != ReadOwner::Listener {
                 None
             } else {
+                if crate::session::tables().generation != generation {
+                    return Err(
+                        "GATT connection changed; subscriptions ended; subscribe again".into(),
+                    );
+                }
                 let subscribed = !views.lock().unwrap().0.is_empty();
                 match if subscribed {
                     watch.poll(&mut d)
@@ -1205,14 +1287,16 @@ mod tests {
     #[cfg(unix)]
     fn listening_shell() -> (Shell, serialport::TTYPort) {
         use serialport::SerialPort;
+        let scope = crate::session::test_scope();
         let (master, slave) = serialport::TTYPort::pair().unwrap();
         let port = slave.name().unwrap();
         drop(slave);
         let dev = Device::open(Some(&port), LISTEN_MS).unwrap();
+        crate::session::bind(Some(&port));
+        let generation = crate::session::tables().generation;
         let (notes_tx, notes_rx) = sync_channel(64);
         let dev = Arc::new(Mutex::new(dev));
-        let stop = Arc::new(AtomicBool::new(false));
-        let pause = Arc::new(AtomicBool::new(false));
+        let control = Arc::new(ListenerControl::new());
         let views = Arc::new(Mutex::new(NotificationViews::default()));
         views.lock().unwrap().set(
             crate::ui::GattTarget {
@@ -1225,24 +1309,23 @@ mod tests {
             ValueFormat::Auto,
             false,
         );
-        let (d, s, p, tx, v) = (
+        let (d, c, tx, v) = (
             dev.clone(),
-            stop.clone(),
-            pause.clone(),
+            control.clone(),
             notes_tx.clone(),
             views.clone(),
         );
-        let thread = std::thread::spawn(move || listen_loop(d, s, p, tx, v));
+        let thread = std::thread::spawn(move || listen_loop(d, c, generation, tx, v));
         (
             Shell {
+                _test_scope: Some(scope),
                 devices: vec![],
                 selected: Some(port.clone()),
-                peripheral: Some("gatt"),
                 listen: Some(Listen {
                     dev,
                     port,
-                    stop,
-                    pause,
+                    generation,
+                    control,
                     thread: Some(thread),
                     views,
                 }),
@@ -1290,16 +1373,16 @@ mod tests {
     fn cached_ble_details_keep_receiving_subscribed_notifications() {
         let (mut sh, mut master) = listening_shell();
         let previous = std::mem::replace(
-            &mut *crate::LAST_BLE.lock().unwrap(),
-            vec![
+            &mut crate::session::tables().ble,
+            crate::session::Table::Ready(vec![
                 serde_json::from_value(
                     serde_json::json!({"address":"02:10:01:10:09:18", "name":"NORDIC", "rssi":-50}),
                 )
                 .unwrap(),
-            ],
+            ]),
         );
         sh.exec("ble show 0");
-        *crate::LAST_BLE.lock().unwrap() = previous;
+        crate::session::tables().ble = previous;
         let kept = sh.listen.is_some();
         if kept {
             send_notification(&mut master);
@@ -1308,6 +1391,46 @@ mod tests {
         sh.stop_listen();
         assert!(kept, "ble show silently stopped the subscription listener");
         assert!(note.unwrap().ends_with("4F 4B  \"OK\""));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_empty_successful_scan_is_cached_and_does_not_restart_the_device() {
+        let (mut sh, mut master) = listening_shell();
+        crate::session::tables().ble.replace(Vec::new());
+        sh.exec("ble list");
+        send_notification(&mut master);
+        let note = sh.notes_rx.recv_timeout(Duration::from_secs(1));
+        assert!(sh.listen.is_some());
+        sh.stop_listen();
+        assert!(note.unwrap().ends_with("4F 4B  \"OK\""));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_explicit_other_port_cannot_read_the_selected_nanos_cached_rows() {
+        let (mut sh, _master) = listening_shell();
+        crate::session::tables().ble.replace(Vec::new());
+        crate::session::tables()
+            .files
+            .replace(vec![serde_json::json!({"path":"old-file"})]);
+        sh.exec("--port /no-nano-for-session-scope-test ble list");
+        assert!(sh.listen.is_none());
+        assert!(!crate::session::tables().ble.is_loaded());
+        assert!(!crate::session::tables().files.is_loaded());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stopping_a_leased_listener_cannot_return_serial_ownership_to_it() {
+        let (mut sh, _master) = listening_shell();
+        let control = Arc::clone(&sh.listen.as_ref().unwrap().control);
+        let lease = control.command().unwrap();
+        control.stop();
+        drop(lease);
+        assert!(control.command().is_err());
+        sh.stop_listen();
+        assert!(sh.listen.is_none());
     }
 
     #[test]
@@ -1626,9 +1749,12 @@ mod tests {
 
     #[test]
     fn account_status_does_not_change_device_or_peripheral_prompts() {
+        let _scope = crate::session::test_scope();
+        crate::session::bind(Some("/dev/fake-nano"));
         let (notes_tx, notes_rx) = sync_channel(1);
         let port = "/dev/fake-nano".to_string();
         let mut sh = Shell {
+            _test_scope: None,
             devices: vec![PortEntry {
                 name: port.clone(),
                 kind: "USB".into(),
@@ -1640,23 +1766,23 @@ mod tests {
                 device: None,
             }],
             selected: Some(port),
-            peripheral: None,
             listen: None,
             account_status: None,
             notes_tx,
             notes_rx,
         };
         assert_eq!(sh.label(), "nano0");
-        sh.peripheral = Some("BLE");
-        assert_eq!(sh.label(), "nano0 (BLE)");
+        crate::session::tables().task =
+            crate::session::TaskPhase::Active(crate::session::RemoteTask::Advertising);
+        assert_eq!(sh.label(), "nano0 (adv)");
         let prompt = NanoPrompt(sh.label());
-        assert_eq!(prompt.render_prompt_left(), "nano0 (BLE)");
+        assert_eq!(prompt.render_prompt_left(), "nano0 (adv)");
         assert_eq!(
             prompt.render_prompt_indicator(PromptEditMode::Default),
             "> "
         );
         sh.selected = None;
-        sh.peripheral = None;
+        crate::session::tables().task = crate::session::TaskPhase::Idle;
         assert_eq!(sh.label(), "infishark");
     }
 

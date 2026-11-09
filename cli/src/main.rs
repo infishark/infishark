@@ -22,9 +22,7 @@ mod portal;
 mod ports;
 mod privs;
 mod recon;
-
 mod session;
-
 mod shell;
 mod signals;
 mod target;
@@ -54,20 +52,6 @@ use infishark::model::{
 };
 use infishark::{hex, pcap};
 
-// Host-held last scans (the device streams results; it doesn't retain them).
-static LAST_BLE: std::sync::Mutex<Vec<infishark::model::BleDevice>> =
-    std::sync::Mutex::new(Vec::new());
-static LAST_BLE_ROWS: std::sync::Mutex<Vec<infishark::model::BleDevice>> =
-    std::sync::Mutex::new(Vec::new());
-static LAST_WIFI: std::sync::Mutex<Vec<infishark::model::Network>> =
-    std::sync::Mutex::new(Vec::new());
-static LAST_IR: std::sync::Mutex<Vec<infishark::ir::IrCapture>> = std::sync::Mutex::new(Vec::new());
-// Files from the last `files ls`, largest first - lets `files pull 1` etc.
-// resolve a row #.
-static LAST_FILES: std::sync::Mutex<Vec<serde_json::Value>> = std::sync::Mutex::new(Vec::new());
-// Characteristic rows from the last `ble gatt enum`, in table order.
-static LAST_GATT: std::sync::Mutex<Vec<ui::GattRow>> = std::sync::Mutex::new(Vec::new());
-
 #[derive(Debug, Parser)]
 #[command(
     name = "infishark",
@@ -95,24 +79,30 @@ struct Cli {
 impl Cli {
     fn open(&self, timeout: u64) -> Result<Device> {
         let mut dev = Device::open(self.port.as_deref(), timeout)?;
+        session::bind(Some(dev.port()));
         warn_firmware(&mut dev)?;
         Ok(dev)
     }
 }
 
 fn warn_firmware(dev: &mut Device) -> Result<()> {
-    warn_firmware_with(|| dev.firmware_identity())
+    if session::tables().identity_checked() {
+        return Ok(());
+    }
+    let port = dev.port().to_string();
+    warn_firmware_with(&port, || dev.firmware_identity())
 }
 
 fn warn_firmware_with(
+    port: &str,
     identity: impl FnOnce() -> infishark::Result<infishark::fw::DeviceFw>,
 ) -> Result<()> {
-    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if ONCE.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return Ok(());
-    }
     match identity() {
         Ok(id) => {
+            let mut state = session::tables();
+            state.bind(port);
+            state.observe_identity(&id);
+            drop(state);
             if id.mode == "ctf" {
                 return Ok(());
             }
@@ -1430,7 +1420,7 @@ fn main() -> ExitCode {
     match run(&cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if signals::is_cancel(&e) => {
-            let _ = writeln!(std::io::stderr());
+            report_cancel(cli.json, &e);
             ExitCode::from(130)
         }
         Err(e) => {
@@ -1442,6 +1432,16 @@ fn main() -> ExitCode {
                 log::err(format!("{e:#}"));
             }
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn report_cancel(json: bool, error: &anyhow::Error) {
+    match ctf::operation_context(error).or_else(|| flash::operation_context(error)) {
+        Some(context) if json => eprintln!("{}", serde_json::json!({"error": context})),
+        Some(context) => log::warn(context),
+        None => {
+            let _ = writeln!(std::io::stderr());
         }
     }
 }
@@ -1462,7 +1462,10 @@ fn api_opts(api: &CtfApiOpts) -> crate::ctf::ApiOpts {
 }
 
 fn dispatch(cli: &Cli, command: &Command) -> Result<()> {
-    match command {
+    session::bind(cli.port.as_deref());
+    let task = command_task(command);
+    let operation = task.map(|(kind, _)| session::TaskOperation::start(kind));
+    let result = match command {
         Command::Ports { all } => ports::run(*all, cli.json),
         Command::Device { action } => cmd_device(cli, action),
         Command::Wifi { oui_db, action } => cmd_wifi(cli, oui_db.as_deref(), action),
@@ -1539,6 +1542,89 @@ fn dispatch(cli: &Cli, command: &Command) -> Result<()> {
                 api: api_opts(api),
             }),
         },
+    };
+    if result.is_ok() {
+        if let Some(operation) = operation {
+            operation.complete(task.unwrap().1);
+        }
+        if matches!(
+            command,
+            Command::Ble {
+                action: BleCmd::Stop | BleCmd::Reset,
+                ..
+            }
+        ) {
+            session::tables().disconnected();
+        }
+    }
+    result
+}
+
+fn command_task(command: &Command) -> Option<(session::RemoteTask, bool)> {
+    use session::RemoteTask;
+    match command {
+        Command::Wifi {
+            action: WifiCmd::List { .. } | WifiCmd::Show { .. },
+            ..
+        } => (!session::tables().wifi.is_loaded()).then_some((RemoteTask::Wifi, false)),
+        Command::Wifi {
+            action:
+                WifiCmd::Saved {
+                    action: SavedCmd::Add { ssid: None, .. },
+                },
+            ..
+        } => Some((RemoteTask::Wifi, false)),
+        Command::Wifi {
+            action: WifiCmd::Saved { .. },
+            ..
+        } => None,
+        Command::Wifi { .. } => Some((RemoteTask::Wifi, false)),
+        Command::Ble { action, .. } => match action {
+            BleCmd::Scan { .. } => Some((RemoteTask::BleScan, false)),
+            BleCmd::List | BleCmd::Show { .. } => {
+                (!session::tables().ble.is_loaded()).then_some((RemoteTask::BleScan, false))
+            }
+            BleCmd::Adv { .. } => Some((RemoteTask::Advertising, true)),
+            BleCmd::Serve { .. } => Some((RemoteTask::Server, true)),
+            BleCmd::Mitm { .. } | BleCmd::Stop | BleCmd::Reset => Some((RemoteTask::Gatt, false)),
+            BleCmd::Hid {
+                action: HidCmd::Start { .. },
+            } => Some((RemoteTask::Hid, true)),
+            BleCmd::Hid {
+                action:
+                    HidCmd::Replay {
+                        decode: false,
+                        view: false,
+                        no_start: false,
+                        ..
+                    }
+                    | HidCmd::Bridge {
+                        no_start: false, ..
+                    },
+            } => Some((RemoteTask::Hid, true)),
+            _ => None,
+        },
+        Command::Ir {
+            action: IrCmd::Show { .. } | IrCmd::Save { .. } | IrCmd::Push { .. },
+        } => None,
+        Command::Ir { .. } => Some((RemoteTask::Ir, false)),
+        Command::Device {
+            action: DeviceCmd::Update { .. },
+        }
+        | Command::Flash {
+            action:
+                Some(
+                    FlashCmd::Latest { .. }
+                    | FlashCmd::Setup { .. }
+                    | FlashCmd::Install { .. }
+                    | FlashCmd::Write { .. }
+                    | FlashCmd::Restore { .. },
+                ),
+        }
+        | Command::Ctf {
+            action: CtfCmd::Start { .. } | CtfCmd::Load { .. } | CtfCmd::Reset,
+        } => Some((RemoteTask::Provisioning, true)),
+        _ => None,
     }
 }
 
@@ -1561,7 +1647,7 @@ fn cmd_device(cli: &Cli, action: &DeviceCmd) -> Result<()> {
         DeviceCmd::Info => {
             let mut dev = Device::open(cli.port.as_deref(), cli.timeout_ms)?;
             let mut info = dev.device_info()?;
-            warn_firmware_with(|| infishark::fw::DeviceFw::from_info(&info))?;
+            warn_firmware_with(dev.port(), || infishark::fw::DeviceFw::from_info(&info))?;
             if let Some(obj) = info.as_object_mut() {
                 obj.insert(
                     "recommended_firmware".into(),
@@ -1628,7 +1714,7 @@ fn cmd_files(cli: &Cli, action: &FilesCmd) -> Result<()> {
             files.sort_by_key(|f| {
                 std::cmp::Reverse(f.get("size").and_then(|x| x.as_u64()).unwrap_or(0))
             });
-            *LAST_FILES.lock().unwrap() = files.clone();
+            session::tables().files.replace(files.clone());
             if cli.json {
                 println!(
                     "{}",
@@ -1719,8 +1805,9 @@ fn cmd_files(cli: &Cli, action: &FilesCmd) -> Result<()> {
 // Resolve a `files` argument to a device path.
 fn resolve_file_target(arg: &str) -> Result<String> {
     if let Ok(n) = arg.parse::<usize>() {
-        let cache = LAST_FILES.lock().unwrap();
-        if cache.is_empty() {
+        let state = session::tables();
+        let cache = state.files.rows();
+        if !state.files.is_loaded() {
             bail!("no cached listing; run `files ls` first (or pass a path)");
         }
         return cache
@@ -1750,7 +1837,8 @@ fn canonical_cli_path(arg: &str) -> String {
 
 // Match a name against cached `files ls` paths (exact path or basename).
 fn cached_path_for(arg: &str) -> Option<String> {
-    let cache = LAST_FILES.lock().unwrap();
+    let state = session::tables();
+    let cache = state.files.rows();
     for f in cache.iter() {
         if let Some(p) = f.get("path").and_then(|x| x.as_str()) {
             if p == arg || p.rsplit('/').next() == Some(arg) {
@@ -2016,7 +2104,7 @@ fn pick_ir_button(remote: &IrRemote) -> Result<&infishark::ir_file::IrButton> {
 }
 
 fn cmd_ir_show(cli: &Cli, index: Option<usize>) -> Result<()> {
-    let caps = LAST_IR.lock().unwrap().clone();
+    let caps = session::tables().ir.snapshot();
     if caps.is_empty() {
         if !cli.json {
             println!("no cached captures; run `ir rx` first");
@@ -2052,7 +2140,8 @@ fn cmd_ir_show(cli: &Cli, index: Option<usize>) -> Result<()> {
 }
 
 fn cached_ir_capture(n: usize) -> Result<IrCapture> {
-    let caps = LAST_IR.lock().unwrap();
+    let state = session::tables();
+    let caps = state.ir.rows();
     if caps.is_empty() {
         bail!("no cached captures; run `ir rx` first");
     }
@@ -2063,7 +2152,7 @@ fn cached_ir_capture(n: usize) -> Result<IrCapture> {
 }
 
 fn cmd_ir_save(cli: &Cli, path: &Path, indexes: &[usize]) -> Result<()> {
-    let caps = LAST_IR.lock().unwrap().clone();
+    let caps = session::tables().ir.snapshot();
     if caps.is_empty() {
         bail!("no cached captures; run `ir rx` first");
     }
@@ -2177,7 +2266,7 @@ fn cmd_ir_rx(
     }
     let _ = dev.stop_current_task();
     // Retain for `ir show` even if the stream ended early.
-    *LAST_IR.lock().unwrap() = caps.clone();
+    session::tables().ir.replace(caps.clone());
     if let Some(path) = out {
         let remote = IrRemote::from_captures(&caps);
         std::fs::write(path, remote.to_ir_string())
@@ -2201,28 +2290,28 @@ fn cmd_ir_rx(
 fn cmd_wifi(cli: &Cli, oui_db: Option<&str>, action: &WifiCmd) -> Result<()> {
     vendors::set_oui(oui_db);
     if let WifiCmd::List { verbose } = action {
-        let mut nets = LAST_WIFI.lock().unwrap().clone();
-        if nets.is_empty() {
+        let mut nets = session::tables().wifi.snapshot();
+        if !session::tables().wifi.is_loaded() {
             let mut dev = cli.open(cli.timeout_ms.max(15_000))?;
             let sp = ui::Spinner::start("scanning networks");
             let scanned = dev.wifi_scan(&WifiScanOpts::default());
             sp.stop();
             nets = scanned?;
             enrich_wifi(oui_db, &mut nets);
-            *LAST_WIFI.lock().unwrap() = nets.clone();
+            session::tables().wifi.replace(nets.clone());
         }
         return print_networks(&mut nets, cli.json, *verbose);
     }
     if let WifiCmd::Show { target } = action {
-        let mut nets = LAST_WIFI.lock().unwrap().clone();
-        if nets.is_empty() {
+        let mut nets = session::tables().wifi.snapshot();
+        if !session::tables().wifi.is_loaded() {
             let mut dev = cli.open(cli.timeout_ms.max(15_000))?;
             let sp = ui::Spinner::start("scanning networks");
             let scanned = dev.wifi_scan(&WifiScanOpts::default());
             sp.stop();
             nets = scanned?;
             enrich_wifi(oui_db, &mut nets);
-            *LAST_WIFI.lock().unwrap() = nets.clone();
+            session::tables().wifi.replace(nets.clone());
         }
         let mut n = recon::resolve_from_cache(&nets, Some(target), None, None)?;
         vendors::fill_wifi(std::slice::from_mut(&mut n));
@@ -2299,7 +2388,7 @@ fn cmd_wifi(cli: &Cli, oui_db: Option<&str>, action: &WifiCmd) -> Result<()> {
             sp.stop();
             let mut nets = nets?;
             enrich_wifi(oui_db, &mut nets);
-            *LAST_WIFI.lock().unwrap() = nets.clone();
+            session::tables().wifi.replace(nets.clone());
             print_networks(&mut nets, cli.json, *verbose)
         }
         WifiCmd::List { .. } | WifiCmd::Show { .. } => {
@@ -2312,7 +2401,7 @@ fn cmd_wifi(cli: &Cli, oui_db: Option<&str>, action: &WifiCmd) -> Result<()> {
             seconds,
         } => {
             // Prefer last scan; otherwise scan. No target/ssid/bssid: interactive picker.
-            let mut nets = LAST_WIFI.lock().unwrap().clone();
+            let mut nets = session::tables().wifi.snapshot();
             let interactive = target.is_none() && ssid.is_none() && bssid.is_none();
             if nets.is_empty() {
                 let opts = WifiScanOpts {
@@ -2328,7 +2417,7 @@ fn cmd_wifi(cli: &Cli, oui_db: Option<&str>, action: &WifiCmd) -> Result<()> {
                 sp.stop();
                 nets = scanned?;
                 enrich_wifi(oui_db, &mut nets);
-                *LAST_WIFI.lock().unwrap() = nets.clone();
+                session::tables().wifi.replace(nets.clone());
             }
             let net = if interactive {
                 if cli.json {
@@ -2814,25 +2903,28 @@ fn pick_saved_index(dev: &mut Device) -> Result<u8> {
 }
 
 fn publish_ble_rows(devs: &[infishark::model::BleDevice]) {
-    *LAST_BLE_ROWS.lock().unwrap() = ui::ble_in_display_order(devs);
+    session::tables()
+        .ble_rows
+        .replace(ui::ble_in_display_order(devs));
 }
 
 /// Scan cache and the active row table, both in the order `ble scan` prints.
 fn publish_ble_scan(devs: &[infishark::model::BleDevice]) {
     let ordered = ui::ble_in_display_order(devs);
-    *LAST_BLE.lock().unwrap() = ordered.clone();
-    *LAST_BLE_ROWS.lock().unwrap() = ordered;
+    let mut state = session::tables();
+    state.ble.replace(ordered.clone());
+    state.ble_rows.replace(ordered);
 }
 
 /// Row number or MAC. `type_known` is set when the type came from the table
 /// or from `--addr-type`. An address we have not seen defaults to public.
 fn resolve_ble_arg(token: &str, explicit_type: Option<u8>) -> Result<ui::ResolvedBle> {
-    let rows = LAST_BLE_ROWS.lock().unwrap().clone();
+    let rows = session::tables().ble_rows.snapshot();
     ui::resolve_ble_target(&rows, token, explicit_type)
 }
 
 fn gatt_table() -> Vec<ui::GattRow> {
-    LAST_GATT.lock().unwrap().clone()
+    session::tables().gatt.snapshot()
 }
 
 fn gatt_select(tokens: &[String], op: ui::GattOp) -> Result<ui::GattSelection> {
@@ -3002,7 +3094,10 @@ fn ble_cached(address: &str) -> Option<infishark::model::BleDevice> {
             .find(|d| d.address.eq_ignore_ascii_case(address))
             .cloned()
     };
-    hit(&LAST_BLE_ROWS.lock().unwrap()).or_else(|| hit(&LAST_BLE.lock().unwrap()))
+    {
+        let state = session::tables();
+        hit(state.ble_rows.rows()).or_else(|| hit(state.ble.rows()))
+    }
 }
 
 fn ble_cached_name(address: &str) -> Option<String> {
@@ -3012,7 +3107,10 @@ fn ble_cached_name(address: &str) -> Option<String> {
             .and_then(|d| d.name.clone())
             .filter(|s| !s.is_empty())
     };
-    hit(&LAST_BLE_ROWS.lock().unwrap()).or_else(|| hit(&LAST_BLE.lock().unwrap()))
+    {
+        let state = session::tables();
+        hit(state.ble_rows.rows()).or_else(|| hit(state.ble.rows()))
+    }
 }
 
 fn cmd_bonds(cli: &Cli, action: Option<&BondsCmd>) -> Result<()> {
@@ -3024,7 +3122,7 @@ fn cmd_bonds(cli: &Cli, action: Option<&BondsCmd>) -> Result<()> {
                 d.paired = true;
             }
             publish_ble_rows(&devices);
-            let mut devices = LAST_BLE_ROWS.lock().unwrap().clone();
+            let mut devices = session::tables().ble_rows.snapshot();
             if cli.json {
                 println!("{}", serde_json::to_string(&devices)?);
             } else if devices.is_empty() {
@@ -3134,8 +3232,8 @@ fn cmd_ble(cli: &Cli, db: &DbOpts, action: &BleCmd) -> Result<()> {
         }
         BleCmd::Bonds { action } => cmd_bonds(cli, action.as_ref()),
         BleCmd::List => {
-            let mut devices = LAST_BLE.lock().unwrap().clone();
-            if devices.is_empty() {
+            let mut devices = session::tables().ble.snapshot();
+            if !session::tables().ble.is_loaded() {
                 let opts = BleScanOpts {
                     duration_ms: Some(10_000),
                     ..Default::default()
@@ -3150,8 +3248,8 @@ fn cmd_ble(cli: &Cli, db: &DbOpts, action: &BleCmd) -> Result<()> {
             print_devices(&mut devices, cli.json)
         }
         BleCmd::Show { index } => {
-            let mut devices = LAST_BLE.lock().unwrap().clone();
-            if devices.is_empty() {
+            let mut devices = session::tables().ble.snapshot();
+            if !session::tables().ble.is_loaded() {
                 let opts = BleScanOpts {
                     duration_ms: Some(10_000),
                     ..Default::default()
@@ -3163,7 +3261,7 @@ fn cmd_ble(cli: &Cli, db: &DbOpts, action: &BleCmd) -> Result<()> {
                 devices = scanned?;
                 enrich_ble(db, &mut devices);
                 publish_ble_scan(&devices);
-                devices = LAST_BLE.lock().unwrap().clone();
+                devices = session::tables().ble.snapshot();
             }
             match index {
                 Some(i) => {
@@ -4213,13 +4311,14 @@ fn verify_gatt_security(
     encrypted: bool,
     authenticated: bool,
 ) -> Result<()> {
-    if encrypted && link.get("encrypted").and_then(|v| v.as_bool()) != Some(true) {
+    let security = session::Security::from_link(link);
+    if encrypted && security.encrypted != Some(true) {
         bail!(
             "connected, but encryption was not confirmed; run `ble gatt status` and `ble gatt pair`"
         );
     }
     if authenticated {
-        match link.get("authenticated").and_then(|v| v.as_bool()) {
+        match security.authenticated {
             Some(true) => {}
             Some(false) => bail!(
                 "connected and encrypted, but MITM authentication was not established; check the pairing method and peer bond"
@@ -4255,6 +4354,7 @@ fn report_gatt_connected(cli: &Cli, dev: &mut Device, required: bool, mitm: bool
     }
     match dev.gatt_link() {
         Ok(link) => {
+            session::tables().observe_link(&link);
             verify_gatt_security(&link, required, mitm)?;
             if cli.json {
                 print_ok(true)
@@ -4372,25 +4472,26 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
             let address = resolved.address;
             let addr_type = resolved.addr_type;
             {
-                let rows = LAST_BLE_ROWS.lock().unwrap();
-                let scan = LAST_BLE.lock().unwrap();
+                let rows = session::tables().ble_rows.snapshot();
+                let scan = session::tables().ble.snapshot();
                 ui::refuse_unconnectable(&rows, &scan, &address)?;
             }
-            *LAST_GATT.lock().unwrap() = Vec::new();
+            let mut operation = Some(session::GattOperation::connect(&address));
             let hid = ble_cached(&address).is_some_and(|d| ui::ble_prefers_passkey(&d));
+            use session::PairingPolicy;
             let mode = if *no_pair {
-                "off"
+                PairingPolicy::Off
             } else if pairing_auth_requested(*mitm, *io_cap, *passkey) {
-                "passkey"
+                PairingPolicy::Passkey
             } else if *secure || io_cap.is_some() {
-                "justworks"
+                PairingPolicy::JustWorks
             } else if hid {
-                "passkey"
+                PairingPolicy::Passkey
             } else {
-                "auto"
+                PairingPolicy::Auto
             };
-            let hid_notice = hid && mode == "passkey" && !*mitm && !*secure;
-            let forced = mode == "passkey" || mode == "justworks";
+            let hid_notice = hid && mode == PairingPolicy::Passkey && !*mitm && !*secure;
+            let forced = mode.forced();
             let opts = GattConnectOpts {
                 addr_type,
                 timeout_ms: *connect_timeout_ms,
@@ -4400,16 +4501,24 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
                 supervision_timeout: *supervision_timeout,
                 secure: false,
                 pair: forced,
-                bond: if mode != "off" { true } else { *bond },
-                mitm: mode == "passkey",
-                sc: if mode != "off" { true } else { *sc },
+                bond: if mode != PairingPolicy::Off {
+                    true
+                } else {
+                    *bond
+                },
+                mitm: mode == PairingPolicy::Passkey,
+                sc: if mode != PairingPolicy::Off {
+                    true
+                } else {
+                    *sc
+                },
                 io_cap: match mode {
-                    "passkey" => Some(pairing_io_cap(*io_cap, *passkey, true)),
-                    "justworks" => Some(pairing_io_cap(*io_cap, *passkey, false)),
+                    PairingPolicy::Passkey => Some(pairing_io_cap(*io_cap, *passkey, true)),
+                    PairingPolicy::JustWorks => Some(pairing_io_cap(*io_cap, *passkey, false)),
                     _ => *io_cap,
                 },
                 passkey: *passkey,
-                pair_mode: Some(mode.to_string()),
+                pair_mode: Some(mode.wire_name().to_string()),
             };
             warn_if_mesh_active(&mut dev);
             if hid_notice && !cli.json {
@@ -4419,7 +4528,7 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
             let saw_pair = std::cell::Cell::new(false);
             // Known type, and no pairing wait: one retry. Otherwise one try
             // per address type so a PIN is not started twice.
-            let tries = if resolved.type_known && mode == "off" {
+            let tries = if resolved.type_known && mode == PairingPolicy::Off {
                 2
             } else {
                 1
@@ -4455,6 +4564,7 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
                     return Err(e.into());
                 }
                 Ok(()) => {
+                    operation.take().unwrap().acknowledged();
                     remember(&mut dev, addr_type);
                     if forced && !saw_pair.get() && !cli.json {
                         log::warn(
@@ -4478,6 +4588,7 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
                             return Err(e2.into());
                         }
                         Ok(()) => {
+                            operation.take().unwrap().acknowledged();
                             remember(&mut dev, alt);
                             if forced && !saw_pair.get() && !cli.json {
                                 log::warn(
@@ -4501,6 +4612,7 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
         }
         GattCmd::Status => {
             let link = dev.gatt_link()?;
+            session::tables().observe_link(&link);
             print_gatt_link(cli, &link)
         }
         GattCmd::Pair {
@@ -4525,13 +4637,15 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
             if !cli.json {
                 log::info("securing the current GATT connection...");
             }
+            let operation = session::GattOperation::pair();
             dev.gatt_pair_with(&opts, |v| watch_pair(cli, v)).map_err(|error| {
                 if !cli.json && matches!(&error, infishark::Error::Device { code: infishark::protocol::ERR_UNKNOWN_COMMAND, .. }) {
                     anyhow::anyhow!("pairing on the current link requires updated Nano firmware; this device does not support `ble gatt pair`")
                 } else { error.into() }
             })?;
-            *LAST_GATT.lock().unwrap() = Vec::new();
+            operation.acknowledged();
             let link = dev.gatt_link()?;
+            session::tables().observe_link(&link);
             verify_gatt_security(&link, true, opts.mitm)?;
             print_gatt_link(cli, &link)
         }
@@ -4540,7 +4654,7 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
             let services = dev.gatt_enum();
             sp.stop();
             let services = services?;
-            *LAST_GATT.lock().unwrap() = ui::gatt_rows(&services);
+            session::tables().gatt.replace(ui::gatt_rows(&services));
             if cli.json {
                 print_value(&gatt_names::named_services(&services)?, true)
             } else {
@@ -4602,8 +4716,9 @@ fn gatt_on(cli: &Cli, db: &DbOpts, action: &GattCmd, mut dev: &mut Device) -> Re
             print_ok(cli.json)
         }
         GattCmd::Disconnect => {
+            let operation = session::GattOperation::disconnect();
             dev.gatt_disconnect()?;
-            *LAST_GATT.lock().unwrap() = Vec::new();
+            operation.acknowledged();
             print_ok(cli.json)
         }
     }
@@ -4700,7 +4815,7 @@ fn bad_ble_address(e: &infishark::Error) -> bool {
 fn print_devices(devs: &mut [infishark::model::BleDevice], as_json: bool) -> Result<()> {
     vendors::fill_ble(devs);
     publish_ble_scan(devs);
-    let mut devs = LAST_BLE.lock().unwrap().clone();
+    let mut devs = session::tables().ble.snapshot();
     if as_json {
         print_items("devices", &devs, true)
     } else {
@@ -4856,6 +4971,7 @@ mod qol_tests {
 
     #[test]
     fn cached_ir_save_and_capture_validation_work_without_a_device() {
+        let _scope = session::test_scope();
         let captures = vec![
             IrCapture::Code(IrCode {
                 protocol: Protocol::Nec,
@@ -4867,7 +4983,7 @@ mod qol_tests {
                 timings: vec![9000, 4500, 560, 1690],
             }),
         ];
-        *LAST_IR.lock().unwrap() = captures.clone();
+        session::tables().ir.replace(captures.clone());
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -4928,7 +5044,7 @@ mod qol_tests {
         let saved = IrRemote::load_strict(&all).unwrap();
         assert_eq!(saved.buttons[0].capture, captures[0]);
         assert_eq!(saved.buttons[1].capture, captures[1]);
-        LAST_IR.lock().unwrap().clear();
+        session::tables().ir.invalidate();
         assert!(
             cached_ir_capture(1)
                 .unwrap_err()
@@ -5240,6 +5356,27 @@ mod gatt_format_tests {
 #[cfg(test)]
 mod pairing_ux_tests {
     use super::*;
+
+    #[test]
+    fn a_failed_firmware_probe_does_not_suppress_a_later_device_check() {
+        let _scope = session::test_scope();
+        session::bind(Some("unresponsive-nano"));
+        warn_firmware_with("unresponsive-nano", || Err(infishark::Error::Timeout)).unwrap();
+        assert!(!session::tables().identity_checked());
+        let identity = infishark::DeviceFw {
+            serial: "nano-a".into(),
+            version: "1.2.0".into(),
+            mode: "ctf".into(),
+            efuse: [0; 6],
+            signature: None,
+        };
+        warn_firmware_with("unresponsive-nano", || Ok(identity.clone())).unwrap();
+        assert!(session::tables().identity_checked());
+        session::bind(Some("second-nano"));
+        assert!(!session::tables().identity_checked());
+        warn_firmware_with("second-nano", || Ok(identity)).unwrap();
+        assert!(session::tables().identity_checked());
+    }
 
     #[test]
     fn status_and_pair_parse_with_separate_pairing_deadline() {

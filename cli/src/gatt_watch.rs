@@ -10,27 +10,46 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(2);
 const DISCONNECTED: &str = "GATT disconnected; subscriptions ended; reconnect and subscribe again";
 
 pub(crate) struct GattWatch {
-    next_probe: Instant,
     interval: Duration,
-    monitor_link: bool,
+    monitor: LinkMonitor,
+    generation: Option<u64>,
+}
+
+enum LinkMonitor {
+    Scheduled(Instant),
+    Unsupported,
+    Disconnected,
 }
 
 impl GattWatch {
     pub(crate) fn new() -> Self {
         Self {
-            next_probe: Instant::now() + PROBE_INTERVAL,
             interval: PROBE_INTERVAL,
-            monitor_link: true,
+            monitor: LinkMonitor::Scheduled(Instant::now() + PROBE_INTERVAL),
+            generation: None,
         }
     }
 
     /// A quiet subscription is healthy. Only an explicit disconnected reply
     /// ends it; older firmware can continue streaming without link monitoring.
     pub(crate) fn poll(&mut self, dev: &mut Device) -> Result<Option<GattNotification>> {
+        let generation = *self
+            .generation
+            .get_or_insert_with(|| crate::session::tables().generation);
+        if !crate::session::tables().owns(dev.port(), generation) {
+            return Err(Error::msg(
+                "GATT session changed; subscriptions ended; subscribe again",
+            ));
+        }
         dev.set_read_timeout(POLL_TIMEOUT)?;
-        if self.monitor_link && Instant::now() >= self.next_probe {
+        if matches!(self.monitor, LinkMonitor::Disconnected) {
+            return Err(Error::msg(DISCONNECTED));
+        }
+        if matches!(self.monitor, LinkMonitor::Scheduled(next) if Instant::now() >= next) {
             let result = self.probe(dev);
-            self.next_probe = Instant::now() + self.interval;
+            if matches!(self.monitor, LinkMonitor::Scheduled(_)) {
+                self.monitor = LinkMonitor::Scheduled(Instant::now() + self.interval);
+            }
             result?;
         }
         dev.poll_notification()
@@ -42,6 +61,12 @@ impl GattWatch {
         // The transport retains notifications received before the response.
         let response = dev.transact(protocol::CMD_BLE_GATT_LINK, b"");
         dev.set_read_timeout(POLL_TIMEOUT)?;
+        let mut session = crate::session::tables();
+        if !session.owns(dev.port(), self.generation.expect("poll binds the monitor")) {
+            return Err(Error::msg(
+                "GATT session changed; subscriptions ended; subscribe again",
+            ));
+        }
         let response = match response {
             Ok(response) => response,
             Err(Error::Timeout) => return Ok(()),
@@ -49,7 +74,7 @@ impl GattWatch {
         };
         match response.error {
             protocol::ERR_UNKNOWN_COMMAND => {
-                self.monitor_link = false;
+                self.monitor = LinkMonitor::Unsupported;
                 return Ok(());
             }
             protocol::ERR_BUSY => return Ok(()),
@@ -59,6 +84,8 @@ impl GattWatch {
         if body.get("reason").and_then(|v| v.as_str()) == Some("not connected")
             || body.get("connected").and_then(|v| v.as_bool()) == Some(false)
         {
+            self.monitor = LinkMonitor::Disconnected;
+            session.disconnected();
             return Err(Error::msg(DISCONNECTED));
         }
         if !response.is_ok() {
@@ -66,6 +93,13 @@ impl GattWatch {
                 code: response.error,
                 message: response.json().into_owned(),
             });
+        }
+        let generation = session.generation;
+        session.observe_link(&body);
+        if session.generation != generation {
+            return Err(Error::msg(
+                "GATT connection changed; subscriptions ended; subscribe again",
+            ));
         }
         Ok(())
     }
@@ -77,19 +111,27 @@ mod tests {
     use serialport::SerialPort;
     use std::io::{Read, Write};
 
-    fn device() -> (Device, serialport::TTYPort) {
+    fn device() -> (
+        Device,
+        serialport::TTYPort,
+        std::sync::MutexGuard<'static, ()>,
+    ) {
+        let scope = crate::session::test_scope();
         let (mut master, slave) = serialport::TTYPort::pair().unwrap();
         master.set_timeout(Duration::from_secs(5)).unwrap();
         let port = slave.name().unwrap();
         drop(slave);
-        (Device::open(Some(&port), 200).unwrap(), master)
+        {
+            crate::session::bind(Some(&port));
+            (Device::open(Some(&port), 200).unwrap(), master, scope)
+        }
     }
 
     fn due_watch(interval: Duration) -> GattWatch {
         GattWatch {
-            next_probe: Instant::now(),
             interval,
-            monitor_link: true,
+            monitor: LinkMonitor::Scheduled(Instant::now()),
+            generation: None,
         }
     }
 
@@ -147,7 +189,7 @@ mod tests {
 
     #[test]
     fn quiet_connected_subscription_survives_repeated_checks() {
-        let (mut dev, mut master) = device();
+        let (mut dev, mut master, _scope) = device();
         let peer = std::thread::spawn(move || {
             for _ in 0..2 {
                 let seq = read_probe(&mut master);
@@ -168,7 +210,7 @@ mod tests {
 
     #[test]
     fn confirmed_disconnect_ends_the_subscription_with_recovery_guidance() {
-        let (mut dev, mut master) = device();
+        let (mut dev, mut master, _scope) = device();
         let peer = std::thread::spawn(move || {
             let seq = read_probe(&mut master);
             reply(
@@ -186,7 +228,7 @@ mod tests {
 
     #[test]
     fn notifications_interleaved_with_a_link_probe_are_preserved() {
-        let (mut dev, mut master) = device();
+        let (mut dev, mut master, _scope) = device();
         let peer = std::thread::spawn(move || {
             let seq = read_probe(&mut master);
             notify(&mut master);
@@ -201,7 +243,7 @@ mod tests {
 
     #[test]
     fn unsupported_link_monitoring_still_receives_notifications_without_more_probes() {
-        let (mut dev, mut master) = device();
+        let (mut dev, mut master, _scope) = device();
         let peer = std::thread::spawn(move || {
             let seq = read_probe(&mut master);
             reply(
@@ -227,7 +269,7 @@ mod tests {
 
     #[test]
     fn probe_timeout_is_inconclusive_and_does_not_stop_later_notifications() {
-        let (mut dev, mut master) = device();
+        let (mut dev, mut master, _scope) = device();
         let peer = std::thread::spawn(move || {
             read_probe(&mut master);
             master
@@ -241,7 +283,7 @@ mod tests {
 
     #[test]
     fn busy_probe_is_inconclusive_and_is_not_retried() {
-        let (mut dev, mut master) = device();
+        let (mut dev, mut master, _scope) = device();
         let peer = std::thread::spawn(move || {
             let seq = read_probe(&mut master);
             reply(&mut master, seq, protocol::ERR_BUSY, r#"{"error":"busy"}"#);
@@ -261,11 +303,34 @@ mod tests {
 
     #[test]
     fn serial_link_errors_propagate() {
-        let (mut dev, master) = device();
+        let (mut dev, master, _scope) = device();
         drop(master);
         assert!(matches!(
             GattWatch::new().poll(&mut dev),
             Err(Error::Closed | Error::Io(_) | Error::Serial(_))
         ));
+    }
+
+    #[test]
+    fn a_delayed_old_device_probe_cannot_update_the_replacement_session() {
+        for body in [
+            r#"{"addr":"old-peer","encrypted":true}"#,
+            r#"{"reason":"not connected"}"#,
+        ] {
+            let (mut dev, mut master, _scope) = device();
+            let peer = std::thread::spawn(move || {
+                let seq = read_probe(&mut master);
+                crate::session::bind(Some("replacement-nano"));
+                crate::session::tables().gatt.replace(Vec::new());
+                reply(&mut master, seq, protocol::ERR_OK, body);
+                master
+            });
+            let error = due_watch(PROBE_INTERVAL).poll(&mut dev).unwrap_err();
+            let _master = peer.join().unwrap();
+            assert!(error.to_string().contains("session changed"));
+            let state = crate::session::tables();
+            assert_eq!(state.gatt_phase, crate::session::GattPhase::Unknown);
+            assert!(state.gatt.is_loaded());
+        }
     }
 }

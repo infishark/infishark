@@ -555,7 +555,7 @@ fn stats_json(
 
 /// Row number from the last `wifi scan` / `wifi list` table.
 pub fn wifi_scan_row(token: &str) -> Result<Network> {
-    let nets = crate::LAST_WIFI.lock().unwrap().clone();
+    let nets = crate::session::tables().wifi.snapshot();
     if nets.is_empty() {
         bail!("no wifi scan yet; run `wifi scan` first");
     }
