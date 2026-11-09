@@ -1,6 +1,192 @@
 //! Offline identity and challenge-bound provisioning regressions.
 use super::*;
 
+struct TestBox {
+    hello: serde_json::Value,
+    loads: usize,
+    resets: usize,
+    next_hello: Option<serde_json::Value>,
+    load_reply: Option<infishark::Result<serde_json::Value>>,
+}
+
+impl TestBox {
+    fn new() -> Self {
+        Self {
+            hello: hello("gate"),
+            loads: 0,
+            resets: 0,
+            next_hello: None,
+            load_reply: None,
+        }
+    }
+}
+
+impl CtfDevice for TestBox {
+    fn hello(&mut self) -> infishark::Result<serde_json::Value> {
+        let reply = self.hello.clone();
+        if let Some(next) = self.next_hello.take() {
+            self.hello = next;
+        }
+        Ok(reply)
+    }
+    fn load(&mut self, _: &serde_json::Value) -> infishark::Result<serde_json::Value> {
+        self.loads += 1;
+        self.load_reply
+            .take()
+            .unwrap_or(Err(infishark::Error::Timeout))
+    }
+    fn reset(&mut self) -> infishark::Result<serde_json::Value> {
+        self.resets += 1;
+        Err(infishark::Error::Timeout)
+    }
+}
+
+#[test]
+fn lost_load_acknowledgement_reports_uncertainty_without_retrying() {
+    let mut dev = TestBox::new();
+    let error = BoundBox::identify(&mut dev, None)
+        .unwrap()
+        .local("flag{test}".into())
+        .unwrap()
+        .load()
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("LOAD outcome uncertain"),
+        "{error:#}"
+    );
+    assert_eq!(dev.loads, 1);
+    assert_eq!(dev.resets, 0);
+}
+
+#[test]
+fn lost_reset_acknowledgement_reports_uncertainty_without_retrying() {
+    let mut dev = TestBox::new();
+    dev.hello["reset"] = serde_json::json!(true);
+    dev.hello["ready"] = serde_json::json!(true);
+    let error = request_reset(&mut dev).err().unwrap();
+    assert!(
+        error.to_string().contains("RESET outcome uncertain"),
+        "{error:#}"
+    );
+    assert_eq!(dev.resets, 1);
+    assert_eq!(dev.loads, 0);
+}
+
+#[test]
+fn issued_ciphertext_is_not_loaded_after_the_box_reboots() {
+    let mut dev = TestBox::new();
+    let mut rebooted = hello("gate");
+    rebooted["pub"] = serde_json::json!(hex::encode_lower(&[8; 32]));
+    dev.next_hello = Some(rebooted);
+    let key = [9; 32];
+    let payload = seal(&key, "gate", b"flag{test}").unwrap();
+    let (url, worker) = super::tests::serve_response(
+        200,
+        &super::tests::issue_fixture(&key, &payload).to_string(),
+    );
+    let pending = BoundBox::identify(&mut dev, Some("gate"))
+        .unwrap()
+        .issue(&Api::at(&url, "synthetic-token", "test"))
+        .unwrap();
+    let error = pending.load().err().unwrap();
+    assert_eq!(
+        error.downcast_ref::<ProvisionFailure>().unwrap().outcome,
+        ProvisionOutcome::Issued
+    );
+    assert!(format!("{error:#}").contains("boot key changed before LOAD"));
+    assert_eq!(dev.loads, 0);
+    assert!(
+        worker
+            .join()
+            .unwrap()
+            .starts_with("POST /v1/challenges/gate/issue ")
+    );
+}
+
+#[test]
+fn malformed_issue_acknowledgement_is_uncertain_and_never_loaded() {
+    let mut dev = TestBox::new();
+    let (url, worker) = super::tests::serve_response(200, "{}");
+    let error = BoundBox::identify(&mut dev, None)
+        .unwrap()
+        .issue(&Api::at(&url, "synthetic-token", "test"))
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.downcast_ref::<ProvisionFailure>().unwrap().outcome,
+        ProvisionOutcome::IssueUncertain
+    );
+    assert_eq!(dev.loads, 0);
+    assert!(
+        worker
+            .join()
+            .unwrap()
+            .starts_with("POST /v1/challenges/gate/issue ")
+    );
+}
+
+#[test]
+fn confirmed_load_requires_unchanged_identity_and_positive_acknowledgement() {
+    let mut dev = TestBox::new();
+    dev.load_reply = Some(Ok(serde_json::json!({"ok": true})));
+    let loaded = BoundBox::identify(&mut dev, Some("gate"))
+        .unwrap()
+        .local("flag{test}".into())
+        .unwrap()
+        .load()
+        .unwrap();
+    assert_eq!(loaded.slug, "gate");
+    assert!(matches!(loaded.origin, LoadOrigin::Local(_)));
+    assert_eq!(dev.loads, 1);
+}
+
+#[test]
+fn confirmed_load_rejection_is_reported_without_retrying() {
+    for reply in [
+        Err(infishark::Error::Device {
+            code: infishark::protocol::ERR_BUSY,
+            message: "peer busy".into(),
+        }),
+        Ok(serde_json::json!({"ok": false})),
+    ] {
+        let mut dev = TestBox::new();
+        dev.load_reply = Some(reply);
+        let error = BoundBox::identify(&mut dev, None)
+            .unwrap()
+            .local("flag{test}".into())
+            .unwrap()
+            .load()
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("LOAD rejected"), "{error:#}");
+        assert!(!error.to_string().contains("uncertain"), "{error:#}");
+        assert_eq!(
+            error.downcast_ref::<ProvisionFailure>().unwrap().outcome,
+            ProvisionOutcome::LoadRejected
+        );
+        assert_eq!(dev.loads, 1);
+    }
+}
+
+#[test]
+fn malformed_load_acknowledgement_remains_uncertain_without_retrying() {
+    let mut dev = TestBox::new();
+    dev.load_reply = Some(Ok(serde_json::json!({})));
+    let error = BoundBox::identify(&mut dev, None)
+        .unwrap()
+        .local("flag{test}".into())
+        .unwrap()
+        .load()
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.downcast_ref::<ProvisionFailure>().unwrap().outcome,
+        ProvisionOutcome::LoadUncertain
+    );
+    assert_eq!(dev.loads, 1);
+}
+
 fn hello(slug: &str) -> serde_json::Value {
     serde_json::json!({"proto": 2, "pub": hex::encode_lower(&[9; 32]), "challenge": slug})
 }

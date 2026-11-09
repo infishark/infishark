@@ -459,24 +459,41 @@ impl Api {
                 "proto": CTF_PROTO,
                 "device_pub": hex::encode_lower(device_pub),
             }),
-        )?;
+        )
+        .context(ProvisionFailure {
+            phase: ProvisionPhase::Issue,
+            outcome: ProvisionOutcome::IssueUncertain,
+        })?;
         if st != 200 {
             // Enforce entitlement for local images without echoing untrusted issue bodies.
             match st {
                 401 => bail!("CTF issue requires valid credentials; log in again or check --token"),
                 403 => bail!("CTF issue requires an active membership"),
                 409 => bail!("CTF issue HTTP 409: already solved; not re-issuing"),
-                503 => bail!("CTF billing or firmware artifact unavailable; try again later"),
-                _ => bail!("CTF issue HTTP {st}"),
+                _ => {
+                    return Err(anyhow::anyhow!("CTF issue HTTP {st}")).context(ProvisionFailure {
+                        phase: ProvisionPhase::IssueResponse,
+                        outcome: ProvisionOutcome::IssueUncertain,
+                    });
+                }
             }
         }
-        let JsonObject(issued) =
-            serde_json::from_str::<JsonObject<IssueBody>>(&body).map_err(|_| {
+        let JsonObject(issued) = serde_json::from_str::<JsonObject<IssueBody>>(&body)
+            .map_err(|_| {
                 anyhow::anyhow!(
                     "invalid ciphertext-only CTF issue response; update the API and CLI together"
                 )
+            })
+            .context(ProvisionFailure {
+                phase: ProvisionPhase::IssueResponse,
+                outcome: ProvisionOutcome::IssueUncertain,
             })?;
-        issued.validate(slug, device_pub)?;
+        issued
+            .validate(slug, device_pub)
+            .context(ProvisionFailure {
+                phase: ProvisionPhase::IssueResponse,
+                outcome: ProvisionOutcome::IssueUncertain,
+            })?;
         Ok(issued)
     }
 
@@ -982,6 +999,33 @@ struct PreparedStart {
     api: Option<Api>,
 }
 
+
+#[derive(Debug)]
+enum PreparedImage {
+    Local(PathBuf),
+    Downloaded {
+        image: DownloadedFirmware,
+        firmware: Firmware,
+    },
+}
+
+
+impl PreparedImage {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Local(path) => path,
+            Self::Downloaded { image, .. } => &image.bin,
+        }
+    }
+
+    fn firmware(&self) -> Option<&Firmware> {
+        match self {
+            Self::Local(_) => None,
+            Self::Downloaded { firmware, .. } => Some(firmware),
+        }
+    }
+}
+
 fn prepare_start(spec: &StartSpec, local: bool, opts: &ApiOpts) -> Result<PreparedStart> {
     let api = if local {
         None
@@ -1190,12 +1234,30 @@ fn box_hello(hello: &serde_json::Value, requested: Option<&str>) -> Result<BoxHe
     })
 }
 
-fn read_box_hello(dev: &mut Device, requested: Option<&str>) -> Result<BoxHello> {
+
+trait CtfDevice {
+    fn hello(&mut self) -> infishark::Result<serde_json::Value>;
+    fn load(&mut self, load: &serde_json::Value) -> infishark::Result<serde_json::Value>;
+    fn reset(&mut self) -> infishark::Result<serde_json::Value>;
+}
+
+
+impl CtfDevice for Device {
+    fn hello(&mut self) -> infishark::Result<serde_json::Value> {
+        self.ctf_hello()
+    }
+    fn load(&mut self, load: &serde_json::Value) -> infishark::Result<serde_json::Value> {
+        self.ctf_load(load)
+    }
+    fn reset(&mut self) -> infishark::Result<serde_json::Value> {
+        self.ctf_reset()
+    }
+}
+
+fn read_box_hello(dev: &mut impl CtfDevice, requested: Option<&str>) -> Result<BoxHello> {
     // Suppress untrusted firmware error bodies; old images must never trigger
     // fallback.
-    let hello = dev
-        .ctf_hello()
-        .map_err(|e| device_error(e, REFLASH_REQUIRED))?;
+    let hello = dev.hello().map_err(|e| device_error(e, REFLASH_REQUIRED))?;
     box_hello(&hello, requested)
 }
 
@@ -1249,6 +1311,208 @@ fn provision_issued(dev: &mut Device, api: &Api, hello: &BoxHello) -> Result<boo
         if body.reused { " (reused)" } else { "" }
     ));
     Ok(body.reused)
+}
+
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ProvisionOutcome {
+    Flashed,
+    IssueUncertain,
+    Issued,
+    LoadRejected,
+    LoadUncertain,
+    ResetUncertain,
+    ResetAcknowledged,
+}
+
+
+#[derive(Clone, Copy, Debug)]
+enum ProvisionPhase {
+    PostFlashBoot,
+    PostFlashHello,
+    Issue,
+    IssueResponse,
+    IdentityRecheck,
+    Load,
+    Reset,
+    ResetReturn,
+}
+
+
+impl std::fmt::Display for ProvisionPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::PostFlashBoot => "post-flash boot",
+            Self::PostFlashHello => "post-flash HELLO",
+            Self::Issue => "ISSUE",
+            Self::IssueResponse => "ISSUE response",
+            Self::IdentityRecheck => "identity recheck",
+            Self::Load => "LOAD",
+            Self::Reset => "RESET",
+            Self::ResetReturn => "reset return",
+        })
+    }
+}
+
+
+#[derive(Clone, Copy, Debug)]
+struct ProvisionFailure {
+    phase: ProvisionPhase,
+    outcome: ProvisionOutcome,
+}
+
+
+impl std::fmt::Display for ProvisionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let detail = match self.outcome {
+            ProvisionOutcome::Flashed => {
+                "flash confirmed; no flag issued or loaded. Inspect the Nano and run `infishark ctf load` when challenge firmware is ready; flashing was not retried"
+            }
+            ProvisionOutcome::IssueUncertain => {
+                "ISSUE outcome uncertain; the server may already have issued a flag. No ISSUE or LOAD retried; inspect `infishark ctf stats` and reconnect before explicitly running `infishark ctf load`"
+            }
+            ProvisionOutcome::Issued => {
+                "flag issuance confirmed; no LOAD sent. Reconnect and run `infishark ctf load`; do not reuse ciphertext after a reboot"
+            }
+            ProvisionOutcome::LoadRejected => {
+                "LOAD rejected; no LOAD retried. Wait for the Nano's current operation to finish or inspect the challenge before explicitly running `infishark ctf load` again"
+            }
+            ProvisionOutcome::LoadUncertain => {
+                "LOAD outcome uncertain; the flag may already be loaded. No LOAD retried; inspect the running challenge before explicitly running `infishark ctf load` again"
+            }
+            ProvisionOutcome::ResetUncertain => {
+                "RESET outcome uncertain; the Nano may already have restarted. No RESET retried; reconnect and inspect the challenge before explicitly resetting again"
+            }
+            ProvisionOutcome::ResetAcknowledged => {
+                "RESET acknowledged; return verification failed. No RESET retried; reconnect and inspect the Nano before explicitly resetting again"
+            }
+        };
+        write!(f, "CTF {} phase: {detail}", self.phase)
+    }
+}
+
+
+impl std::error::Error for ProvisionFailure {}
+
+
+pub(crate) fn operation_context(error: &anyhow::Error) -> Option<String> {
+    error
+        .downcast_ref::<ProvisionFailure>()
+        .map(ToString::to_string)
+}
+
+
+/// HELLO is captured only from the active connection, after any flash/reboot.
+struct BoundBox<'a, D: CtfDevice> {
+    device: &'a mut D,
+    identity: BoxHello,
+}
+
+
+impl<'a, D: CtfDevice> BoundBox<'a, D> {
+    fn identify(device: &'a mut D, requested: Option<&str>) -> Result<Self> {
+        let identity = read_box_hello(device, requested)?;
+        Ok(Self { device, identity })
+    }
+
+    fn local(self, flag: String) -> Result<PendingLoad<'a, D>> {
+        let load = seal(&self.identity.key, &self.identity.slug, flag.as_bytes())?;
+        Ok(PendingLoad {
+            bound: self,
+            payload: load_json(&load),
+            origin: LoadOrigin::Local(flag),
+        })
+    }
+
+    fn issue(self, api: &Api) -> Result<PendingLoad<'a, D>> {
+        log::info(format!("issuing {}", self.identity.slug));
+        let body = api.issue(&self.identity.slug, &self.identity.key)?;
+        Ok(PendingLoad {
+            bound: self,
+            payload: serde_json::to_value(&body.load)?,
+            origin: LoadOrigin::Issued {
+                reused: body.reused,
+            },
+        })
+    }
+}
+
+
+enum LoadOrigin {
+    Local(String),
+    Issued { reused: bool },
+}
+
+
+struct PendingLoad<'a, D: CtfDevice> {
+    bound: BoundBox<'a, D>,
+    payload: serde_json::Value,
+    origin: LoadOrigin,
+}
+
+
+struct LoadedBox {
+    slug: String,
+    origin: LoadOrigin,
+}
+
+
+impl<D: CtfDevice> PendingLoad<'_, D> {
+    fn load(self) -> Result<LoadedBox> {
+        let check = (|| -> Result<()> {
+            ensure_running()?;
+            let after = read_box_hello(self.bound.device, None)?;
+            check_load_identity(&self.bound.identity, &after)
+        })();
+        match &self.origin {
+            LoadOrigin::Issued { .. } => check.context(ProvisionFailure { phase: ProvisionPhase::IdentityRecheck, outcome: ProvisionOutcome::Issued })?,
+            LoadOrigin::Local(_) => check.context("CTF identity recheck after local sealing failed; no LOAD sent; safe to restart local provisioning")?,
+        }
+        // LOAD is deliberately sent once. A lost/malformed acknowledgement is not rejection.
+        let response = match self.bound.device.load(&self.payload) {
+            Ok(response) => response,
+            Err(infishark::Error::Device {
+                code: infishark::protocol::ERR_BUSY,
+                ..
+            }) => {
+                return Err(anyhow::anyhow!("device is busy")).context(ProvisionFailure {
+                    phase: ProvisionPhase::Load,
+                    outcome: ProvisionOutcome::LoadRejected,
+                });
+            }
+            Err(error) => {
+                return Err(device_error(error, "CTF LOAD acknowledgement missing")).context(
+                    ProvisionFailure {
+                        phase: ProvisionPhase::Load,
+                        outcome: ProvisionOutcome::LoadUncertain,
+                    },
+                );
+            }
+        };
+        match response.get("ok").and_then(|ok| ok.as_bool()) {
+            Some(true) => {}
+            Some(false) => {
+                return Err(anyhow::anyhow!("negative CTF LOAD acknowledgement")).context(
+                    ProvisionFailure {
+                        phase: ProvisionPhase::Load,
+                        outcome: ProvisionOutcome::LoadRejected,
+                    },
+                );
+            }
+            None => {
+                return Err(anyhow::anyhow!("invalid CTF LOAD acknowledgement")).context(
+                    ProvisionFailure {
+                        phase: ProvisionPhase::Load,
+                        outcome: ProvisionOutcome::LoadUncertain,
+                    },
+                );
+            }
+        }
+        Ok(LoadedBox {
+            slug: self.bound.identity.slug,
+            origin: self.origin,
+        })
+    }
 }
 
 const SWITCH_ON: &str = "leave the switch on if you unplug the box. it keeps running on battery.";
@@ -1485,6 +1749,30 @@ fn check_reset_return(before: &BoxHello, kept: bool, hello: &serde_json::Value) 
     Ok(())
 }
 
+
+struct ResetAcknowledged {
+    before: BoxHello,
+    kept: bool,
+}
+
+
+fn request_reset(device: &mut impl CtfDevice) -> Result<ResetAcknowledged> {
+    let hello = device
+        .hello()
+        .map_err(|e| device_error(e, REFLASH_REQUIRED))?;
+    let (before, ready) = reset_hello(&hello)?;
+    let uncertain = ProvisionFailure {
+        phase: ProvisionPhase::Reset,
+        outcome: ProvisionOutcome::ResetUncertain,
+    };
+    let body = device
+        .reset()
+        .map_err(|e| device_error(e, "CTF reset acknowledgement failed"))
+        .context(uncertain)?;
+    let kept = reset_ack(&body, ready).context(uncertain)?;
+    Ok(ResetAcknowledged { before, kept })
+}
+
 pub fn reset(json: bool, port: Option<&str>, timeout_ms: u64) -> Result<()> {
     signals::install_sigint();
     ensure_running()?;
@@ -1568,7 +1856,10 @@ mod tests {
         serve_response(status, body).0
     }
 
-    fn serve_response(status: u16, body: &str) -> (String, std::thread::JoinHandle<String>) {
+    pub(super) fn serve_response(
+        status: u16,
+        body: &str,
+    ) -> (String, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let body = body.to_string();
@@ -1921,7 +2212,7 @@ mod tests {
         assert!(check_slug("a/b").is_err());
     }
 
-    fn issue_fixture(device_pub: &[u8; 32], load: &Load) -> serde_json::Value {
+    pub(super) fn issue_fixture(device_pub: &[u8; 32], load: &Load) -> serde_json::Value {
         serde_json::json!({
             "proto": CTF_PROTO,
             "challenge": "gate",
