@@ -1,6 +1,6 @@
 # CLI distribution
 
-The CLI version is 0.3.2 and its distribution revision is 1. This build uses the original v0.3.2 source commit `8e65754e8fab4b06a45ac4f6b2b4d86f25d05d60` with changes to CLI installation and updating. The original release tag and archives stay at their original hashes.
+The CLI version is 0.3.3 and its distribution revision is 1. The source commit and build details are recorded in `release-provenance.json`. Existing release archives remain unchanged.
 
 The CDN installers use `https://cdn.infishark.com/cli/latest.txt` to select a complete R2 release. If that lookup is unavailable, they can install the latest GitHub release after checking its `SHA256SUMS`. A malformed manifest or failed archive checksum stops installation. GitHub fallback installs the updater included in the GitHub release. Unsupported platforms need a manual source build; the installer no longer installs system packages or starts a Cargo build automatically.
 
@@ -14,7 +14,7 @@ The original GitHub v0.3.2 executable has no R2 update path. Its users must reru
 
 ```text
 infishark-cli-release 1
-version 0.3.2
+version 0.3.3
 revision 1
 asset x86_64-unknown-linux-gnu <sha256> <bytes>
 asset aarch64-unknown-linux-gnu <sha256> <bytes>

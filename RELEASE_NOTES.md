@@ -1,10 +1,11 @@
-CTF challenges are now available through the InfiShark CLI.
+InfiShark 0.3.3 improves BLE inspection and session reliability.
 
-- Create and verify an account, sign in, and track progress shared with the CTF website.
-- Prepare a challenge target with verified firmware downloads, load its encrypted flag, read hints, and submit a solution.
-- Restore stock firmware after a challenge, with cancellation checks around firmware preparation.
-- Use the expanded Bluetooth GATT, Wi-Fi, infrared and HID commands included in this release.
+- Read and subscribe with `--format ascii`, `hex`, `hex-spaced`, `bits`, or `auto`. The shell shows hex with readable text previews by default.
+- Send literal ASCII with `ble gatt write --format ascii`, without adding a newline or decoding escapes.
+- Pair without reconnecting using `ble gatt pair`, and inspect link security with `ble gatt status`.
+- Show connectability in BLE scan tables, preserve subscriptions between commands, and report link loss.
+- Keep cached tables and listeners tied to their device session, and preserve other event streams while commands wait.
+- Verify firmware downloads before replacing cached files, report uncertain CTF and flash outcomes, and clean up adapter and HID sessions after errors.
+- Verify CLI update archives from GitHub or R2 before replacing the executable.
 
-CTF preparation requires matching protocol-2 challenge firmware. Keep the attacker Nano on stock firmware. Dedicated paired-device challenges will become available separately.
-
-Use the standard InfiShark installer to update, then run `infishark ctf --help`. This release includes Linux x86-64/ARM64, macOS Intel/Apple Silicon and Windows x86-64 packages, along with archive checksums and source provenance.
+This release includes Linux x86-64/ARM64, macOS Intel/Apple Silicon and Windows x86-64 packages, with checksums and source provenance.
