@@ -164,11 +164,10 @@ mod tests {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io::{Read, Write};
-    use std::sync::atomic::Ordering;
-
     use std::os::fd::AsRawFd;
-
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
     use std::time::Duration;
 
     use anyhow::{Context, Result, bail};
@@ -185,6 +184,126 @@ mod linux {
     // Host end of the /30; the device's slip netif is 192.168.7.1.
     const HOST_CIDR: &str = "192.168.7.2/30";
     const DEVICE_GW: &str = "192.168.7.1";
+
+    struct OnDrop<F: FnMut()>(F);
+
+    impl<F: FnMut()> Drop for OnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    struct Pumps {
+        running: Arc<AtomicBool>,
+        workers: Vec<JoinHandle<Result<()>>>,
+    }
+
+    impl Pumps {
+        fn new() -> Self {
+            Self {
+                running: Arc::new(AtomicBool::new(true)),
+                workers: Vec::new(),
+            }
+        }
+
+        fn finish(&mut self) -> Result<()> {
+            self.running.store(false, Ordering::SeqCst);
+            let mut first_error = None;
+            for worker in self.workers.drain(..) {
+                let result = worker
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("adapter worker panicked")));
+                if let Err(error) = result {
+                    first_error.get_or_insert(error);
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        }
+    }
+
+    impl Drop for Pumps {
+        fn drop(&mut self) {
+            let _ = self.finish();
+        }
+    }
+
+    fn spawn_worker(
+        running: Arc<AtomicBool>,
+        work: impl FnOnce(&AtomicBool) -> Result<()> + Send + 'static,
+    ) -> JoinHandle<Result<()>> {
+        std::thread::spawn(move || {
+            let stopped = Arc::clone(&running);
+            let _stop_peers = OnDrop(move || stopped.store(false, Ordering::SeqCst));
+            work(&running)
+        })
+    }
+
+    struct NetworkCleanup<F: FnMut(&str, &[&str]) -> Result<()>> {
+        run: F,
+        ifname: String,
+        mss: u32,
+        mss_added: bool,
+        saved_default: Option<String>,
+        route_changed: bool,
+    }
+
+    impl<F: FnMut(&str, &[&str]) -> Result<()>> Drop for NetworkCleanup<F> {
+        fn drop(&mut self) {
+            if self.route_changed {
+                if let Some(line) = &self.saved_default {
+                    let mut args = vec!["route", "replace"];
+                    args.extend(line.split_whitespace());
+                    let _ = (self.run)("ip", &args);
+                } else {
+                    let _ = (self.run)("ip", &["route", "del", "default", "dev", &self.ifname]);
+                }
+            }
+            if self.mss_added {
+                let _ = (self.run)(
+                    "iptables",
+                    &mss_clamp_args("-D", &self.ifname, &self.mss.to_string()),
+                );
+            }
+        }
+    }
+
+    fn configure_network<F: FnMut(&str, &[&str]) -> Result<()>>(
+        ifname: &str,
+        opts: &AdapterOpts,
+        saved_default: Option<String>,
+        run: F,
+    ) -> Result<NetworkCleanup<F>> {
+        let mut cleanup = NetworkCleanup {
+            run,
+            ifname: ifname.into(),
+            mss: opts.mss,
+            mss_added: false,
+            saved_default,
+            route_changed: false,
+        };
+        (cleanup.run)("ip", &["addr", "add", HOST_CIDR, "dev", ifname])?;
+        (cleanup.run)(
+            "ip",
+            &["link", "set", ifname, "mtu", &opts.mtu.to_string(), "up"],
+        )?;
+        (cleanup.run)(
+            "iptables",
+            &mss_clamp_args("-A", ifname, &opts.mss.to_string()),
+        )?;
+        cleanup.mss_added = true;
+        if opts.route_all {
+            // Arm rollback before changing the route, including a command that
+            // changes it but fails to report success.
+            cleanup.route_changed = true;
+            (cleanup.run)(
+                "ip",
+                &[
+                    "route", "replace", "default", "via", DEVICE_GW, "dev", ifname,
+                ],
+            )?;
+        }
+        Ok(cleanup)
+    }
 
     pub fn run(
         mut dev: Device,
@@ -207,36 +326,65 @@ mod linux {
     }
 
     fn pump(port: Box<dyn SerialPort>, opts: AdapterOpts) -> Result<()> {
-        let (tun_read, ifname) = open_tun(&opts.ifname)?;
-        let tun_write = tun_read.try_clone().context("cloning tun fd")?;
-
-        setup_iface(&ifname, opts.mtu)?;
-        add_mss_clamp(&ifname, opts.mss)?;
+        let writer = Arc::new(Mutex::new(port));
+        let stop_writer = Arc::clone(&writer);
+        // The firmware already switched to SLIP. Even a failed host setup must
+        // send STOP before releasing the port.
+        let _stop_device = OnDrop(move || {
+            if let Ok(mut port) = stop_writer.lock() {
+                let _ = port.write_all(&slip_encode(&[CTRL_MAGIC, CTRL_STOP]));
+            }
+        });
+        writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("serial writer lock poisoned"))?
+            .set_timeout(Duration::from_millis(250))?;
+        // Keep one descriptor here until network rollback has finished; worker
+        // exit must not remove the non-persistent interface before that.
+        let (tun, ifname) = open_tun(&opts.ifname)?;
+        let tun_read = tun.try_clone().context("cloning tun reader")?;
+        let tun_write = tun.try_clone().context("cloning tun writer")?;
         let saved_default = if opts.route_all {
-            let saved = current_default();
-            set_default_route(&ifname)?;
+            current_default()?
+        } else {
+            None
+        };
+        let _network = configure_network(&ifname, &opts, saved_default, run_cmd)?;
+        if opts.route_all {
             crate::log::info(format!(
                 "routing all traffic through {ifname} (if DNS was on the old LAN, set a public resolver)"
             ));
-            saved
         } else {
             crate::log::info(format!("interface {ifname} is up"));
             crate::log::info(format!(
                 "route with: sudo ip route add <dest> via {DEVICE_GW} dev {ifname}"
             ));
             crate::log::info("or re-run with --route-all");
-            None
-        };
+        }
 
         install_sigint();
 
-        let reader = port.try_clone().context("cloning serial port")?;
-        let writer = Arc::new(Mutex::new(port));
-
-        let t_out = spawn_tun_to_serial(tun_read, Arc::clone(&writer));
-        let t_in = spawn_serial_to_tun(reader, tun_write);
+        let reader = writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("serial writer lock poisoned"))?
+            .try_clone()
+            .context("cloning serial port")?;
+        // Declared after network setup so Drop joins workers before undoing
+        // routes/MSS or releasing the TUN file descriptors.
+        let mut pumps = Pumps::new();
+        pumps.workers.push(spawn_tun_to_serial(
+            tun_read,
+            Arc::clone(&writer),
+            Arc::clone(&pumps.running),
+        ));
+        pumps.workers.push(spawn_serial_to_tun(
+            reader,
+            tun_write,
+            Arc::clone(&pumps.running),
+        ));
 
         let saved_tty = enable_raw_stdin();
+        let _restore_tty = OnDrop(|| restore_stdin(&saved_tty));
         let mut oled_on = !opts.no_oled;
         if opts.no_oled {
             send_oled(&writer, false);
@@ -247,7 +395,7 @@ mod linux {
             crate::log::info("adapter running (ctrl-c stops)");
         }
 
-        while RUNNING.load(Ordering::SeqCst) {
+        while RUNNING.load(Ordering::SeqCst) && pumps.running.load(Ordering::SeqCst) {
             if saved_tty.is_some() && stdin_ready(150) {
                 let mut b = [0u8; 1];
                 let nr = unsafe { libc::read(0, b.as_mut_ptr() as *mut libc::c_void, 1) };
@@ -263,99 +411,90 @@ mod linux {
                 std::thread::sleep(Duration::from_millis(150));
             }
         }
-        restore_stdin(&saved_tty);
-
         crate::log::info("stopping adapter");
-        if let Ok(mut w) = writer.lock() {
-            let _ = w.write_all(&slip_encode(&[CTRL_MAGIC, CTRL_STOP]));
-            let _ = w.flush();
-        }
-        std::thread::sleep(Duration::from_millis(150));
-        restore_default(&saved_default);
-        del_mss_clamp(&ifname, opts.mss);
-        drop(t_out);
-        drop(t_in);
-        Ok(())
+        pumps.finish()
     }
 
     fn spawn_tun_to_serial(
         mut tun: std::fs::File,
         writer: Arc<Mutex<Box<dyn SerialPort>>>,
-    ) -> std::thread::JoinHandle<()> {
+        running: Arc<AtomicBool>,
+    ) -> JoinHandle<Result<()>> {
         use std::os::fd::AsRawFd;
         let fd = tun.as_raw_fd();
-        std::thread::spawn(move || {
+        spawn_worker(running, move |running| {
             let mut buf = [0u8; 2048];
             let mut pfd = libc::pollfd {
                 fd,
                 events: libc::POLLIN,
                 revents: 0,
             };
-            while RUNNING.load(Ordering::SeqCst) {
+            while running.load(Ordering::SeqCst) {
                 let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
                 if rc < 0 {
                     let err = std::io::Error::last_os_error();
                     if err.kind() == std::io::ErrorKind::Interrupted {
                         continue;
                     }
-                    break;
+                    return Err(err).context("polling adapter TUN");
                 }
                 if rc == 0 {
                     continue;
                 }
                 match tun.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => bail!("adapter TUN closed"),
                     Ok(n) => {
                         let frame = slip_encode(&buf[..n]);
-                        if let Ok(mut w) = writer.lock() {
-                            if w.write_all(&frame).and_then(|_| w.flush()).is_err() {
-                                break;
-                            }
-                        }
+                        let mut w = writer
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("serial writer lock poisoned"))?;
+                        // Serial writes are unbuffered. flush/tcdrain can block
+                        // outside the timeout and prevent cleanup from joining.
+                        w.write_all(&frame)
+                            .context("writing adapter serial frame")?;
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    Err(error) => return Err(error).context("reading adapter TUN"),
                 }
             }
-            RUNNING.store(false, Ordering::SeqCst);
+            Ok(())
         })
     }
 
     fn spawn_serial_to_tun(
         mut reader: Box<dyn SerialPort>,
         mut tun: std::fs::File,
-    ) -> std::thread::JoinHandle<()> {
-        let _ = reader.set_timeout(Duration::from_millis(250));
-        std::thread::spawn(move || {
+        running: Arc<AtomicBool>,
+    ) -> JoinHandle<Result<()>> {
+        spawn_worker(running, move |running| {
             let mut dec = SlipDecoder::new();
             let mut buf = [0u8; 2048];
-            while RUNNING.load(Ordering::SeqCst) {
+            while running.load(Ordering::SeqCst) {
                 match reader.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => bail!("adapter serial connection closed"),
                     Ok(n) => {
-                        let mut err = false;
+                        let mut error = None;
                         dec.feed(&buf[..n], |pkt| {
-                            if tun.write_all(pkt).is_err() {
-                                err = true;
+                            if error.is_none() {
+                                error = tun.write_all(pkt).err();
                             }
                         });
-                        if err {
-                            break;
+                        if let Some(error) = error {
+                            return Err(error).context("writing adapter TUN");
                         }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
-                    Err(_) => break,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error).context("reading adapter serial frames"),
                 }
             }
-            RUNNING.store(false, Ordering::SeqCst);
+            Ok(())
         })
     }
 
     const IFF_TUN: libc::c_short = 0x0001;
     const IFF_NO_PI: libc::c_short = 0x1000;
-
     const IFF_TUN_EXCL: libc::c_short = 0x8000u16 as libc::c_short;
-
     const TUNSETIFF: libc::c_ulong = 0x400454ca; // _IOW('T', 202, int)
 
     #[repr(C)]
@@ -385,7 +524,6 @@ mod linux {
             },
         )
     }
-
 
     fn open_tun_with(
         name: &str,
@@ -418,7 +556,6 @@ mod linux {
     fn send_oled(writer: &Arc<Mutex<Box<dyn SerialPort>>>, on: bool) {
         if let Ok(mut w) = writer.lock() {
             let _ = w.write_all(&slip_encode(&[CTRL_MAGIC, CTRL_OLED, on as u8]));
-            let _ = w.flush();
         }
     }
 
@@ -453,14 +590,6 @@ mod linux {
         unsafe { libc::poll(&mut pfd, 1, timeout_ms) > 0 && (pfd.revents & libc::POLLIN) != 0 }
     }
 
-    fn setup_iface(ifname: &str, mtu: u32) -> Result<()> {
-        run_cmd("ip", &["addr", "add", HOST_CIDR, "dev", ifname])?;
-        run_cmd(
-            "ip",
-            &["link", "set", ifname, "mtu", &mtu.to_string(), "up"],
-        )
-    }
-
     // Clamp TCP MSS so large packets are not dropped in the tunnel.
     fn mss_clamp_args<'a>(op: &'a str, ifname: &'a str, mss: &'a str) -> [&'a str; 15] {
         [
@@ -482,41 +611,19 @@ mod linux {
         ]
     }
 
-    fn add_mss_clamp(ifname: &str, mss: u32) -> Result<()> {
-        run_cmd("iptables", &mss_clamp_args("-A", ifname, &mss.to_string()))
-    }
-
-    fn del_mss_clamp(ifname: &str, mss: u32) {
-        let _ = run_cmd("iptables", &mss_clamp_args("-D", ifname, &mss.to_string()));
-    }
-
-    fn current_default() -> Option<String> {
+    fn current_default() -> Result<Option<String>> {
         let out = std::process::Command::new(crate::privs::tool_path("ip"))
             .args(["route", "show", "default"])
             .output()
-            .ok()?;
-        String::from_utf8_lossy(&out.stdout)
+            .context("reading the default route before starting the adapter")?;
+        if !out.status.success() {
+            bail!("could not read the default route ({})", out.status);
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
             .lines()
             .next()
             .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-    }
-
-    fn set_default_route(ifname: &str) -> Result<()> {
-        run_cmd(
-            "ip",
-            &[
-                "route", "replace", "default", "via", DEVICE_GW, "dev", ifname,
-            ],
-        )
-    }
-
-    fn restore_default(saved: &Option<String>) {
-        if let Some(line) = saved {
-            let mut args = vec!["route", "replace"];
-            args.extend(line.split_whitespace());
-            let _ = run_cmd("ip", &args);
-        }
+            .filter(|l| !l.is_empty()))
     }
 
     fn run_cmd(prog: &str, args: &[&str]) -> Result<()> {
@@ -534,7 +641,19 @@ mod linux {
     #[cfg(test)]
     mod cleanup_tests {
         use super::*;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::atomic::AtomicUsize;
 
+        fn opts() -> AdapterOpts {
+            AdapterOpts {
+                ifname: "fake-tun".into(),
+                mtu: 1400,
+                mss: 1360,
+                route_all: true,
+                no_oled: false,
+            }
+        }
 
         #[test]
         fn existing_tun_is_rejected_without_attaching_or_reconfiguring_it() {
@@ -561,10 +680,135 @@ mod linux {
             );
         }
 
+        #[test]
+        fn partial_network_setup_rolls_back_only_acquired_resources() {
+            for fail_at in 1..=4 {
+                let calls = Rc::new(RefCell::new(Vec::new()));
+                let log = Rc::clone(&calls);
+                let result = configure_network(
+                    "fake-tun",
+                    &opts(),
+                    Some("default via 10.0.0.1 dev eth0".into()),
+                    move |prog, args| {
+                        let mut calls = log.borrow_mut();
+                        calls.push(format!("{prog} {}", args.join(" ")));
+                        if calls.len() == fail_at {
+                            bail!("setup {fail_at} failed");
+                        }
+                        // Failed cleanup must not replace the setup failure,
+                        // and must not prevent the next cleanup action.
+                        if calls.len() > fail_at {
+                            bail!("rollback failed");
+                        }
+                        Ok(())
+                    },
+                );
+                assert_eq!(
+                    result.err().unwrap().to_string(),
+                    format!("setup {fail_at} failed")
+                );
+                let calls = calls.borrow();
+                if fail_at < 4 {
+                    assert_eq!(calls.len(), fail_at);
+                } else {
+                    assert_eq!(calls.len(), 6);
+                    assert_eq!(calls[4], "ip route replace default via 10.0.0.1 dev eth0");
+                    assert!(calls[5].contains("iptables -t mangle -D POSTROUTING -o fake-tun"));
+                }
+            }
+        }
 
+        #[test]
+        fn later_failure_restores_terminal_then_route_and_mss() {
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let log = Rc::clone(&calls);
+            let result: Result<()> = (|| {
+                let _network = configure_network(
+                    "fake-tun",
+                    &opts(),
+                    Some("default via 10.0.0.1 dev eth0".into()),
+                    move |prog, args| {
+                        log.borrow_mut().push(format!("{prog} {}", args.join(" ")));
+                        Ok(())
+                    },
+                )?;
+                let _terminal = OnDrop(|| calls.borrow_mut().push("terminal restored".into()));
+                bail!("session failed");
+            })();
+            assert_eq!(result.unwrap_err().to_string(), "session failed");
+            let calls = calls.borrow();
+            assert_eq!(calls[4], "terminal restored");
+            assert_eq!(calls[5], "ip route replace default via 10.0.0.1 dev eth0");
+            assert!(calls[6].contains("iptables -t mangle -D POSTROUTING -o fake-tun"));
+        }
 
+        #[test]
+        fn teardown_removes_the_adapter_default_when_no_route_existed_before() {
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let log = Rc::clone(&calls);
+            let network = configure_network("fake-tun", &opts(), None, move |prog, args| {
+                log.borrow_mut().push(format!("{prog} {}", args.join(" ")));
+                Ok(())
+            })
+            .unwrap();
+            drop(network);
+            let calls = calls.borrow();
+            assert_eq!(calls[4], "ip route del default dev fake-tun");
+            assert!(calls[5].contains("iptables -t mangle -D POSTROUTING -o fake-tun"));
+        }
 
+        #[test]
+        fn worker_failure_stops_and_joins_its_peer_and_preserves_the_error() {
+            let mut pumps = Pumps::new();
+            let peer_exited = Arc::new(AtomicBool::new(false));
+            let exited = Arc::clone(&peer_exited);
+            pumps
+                .workers
+                .push(spawn_worker(Arc::clone(&pumps.running), |_| {
+                    bail!("serial failed")
+                }));
+            pumps
+                .workers
+                .push(spawn_worker(Arc::clone(&pumps.running), move |running| {
+                    while running.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    exited.store(true, Ordering::SeqCst);
+                    Ok(())
+                }));
+            let error = pumps.finish().unwrap_err();
+            assert_eq!(error.to_string(), "serial failed");
+            assert!(peer_exited.load(Ordering::SeqCst));
+            assert!(pumps.workers.is_empty());
+            assert!(!pumps.running.load(Ordering::SeqCst));
+        }
 
+        #[test]
+        fn cancellation_unwind_joins_workers_before_a_new_session_can_start() {
+            let exited = Arc::new(AtomicUsize::new(0));
+            let mut old_token = None;
+            let result: Result<()> = (|| {
+                let mut pumps = Pumps::new();
+                old_token = Some(Arc::clone(&pumps.running));
+                for _ in 0..2 {
+                    let exited = Arc::clone(&exited);
+                    pumps
+                        .workers
+                        .push(spawn_worker(Arc::clone(&pumps.running), move |running| {
+                            while running.load(Ordering::SeqCst) {
+                                std::thread::yield_now();
+                            }
+                            exited.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        }));
+                }
+                Err(crate::signals::cancelled())
+            })();
+            assert!(crate::signals::is_cancel(&result.unwrap_err()));
+            assert_eq!(exited.load(Ordering::SeqCst), 2);
+            let new_session = Pumps::new();
+            assert!(new_session.running.load(Ordering::SeqCst));
+            assert!(!old_token.unwrap().load(Ordering::SeqCst));
+        }
     }
-
 }
