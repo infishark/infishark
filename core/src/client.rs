@@ -69,7 +69,12 @@ impl Device {
     }
 
     pub fn ctf_load(&mut self, body: &serde_json::Value) -> Result<serde_json::Value> {
-        self.json_command(protocol::CMD_CTF_LOAD, body.to_string().as_bytes())
+        // Provisioning is a one-shot side effect, even when firmware says BUSY.
+        let response = self
+            .transport
+            .transact(protocol::CMD_CTF_LOAD, body.to_string().as_bytes())?;
+        check(&response)?;
+        Ok(serde_json::from_slice(&response.body)?)
     }
 
     /// Restart a challenge box while retaining its loaded RAM flag.
@@ -1426,7 +1431,29 @@ mod notification_during_command_tests {
         }
     }
 
-
+    #[test]
+    fn ctf_load_busy_response_does_not_retry_the_load() {
+        let mut wire = Vec::new();
+        for seq in 0..4 {
+            let mut payload = protocol::CMD_CTF_LOAD.to_le_bytes().to_vec();
+            payload.extend([protocol::ERR_BUSY, protocol::RESP_JSON]);
+            payload.extend_from_slice(b"{}");
+            wire.extend(frame::encode(protocol::PKT_RESPONSE, seq, &payload));
+        }
+        let (mut dev, mut peer) = device_with_wire(&wire);
+        let error = dev.ctf_load(&serde_json::json!({})).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Device {
+                code: protocol::ERR_BUSY,
+                ..
+            }
+        ));
+        let mut bytes = [0u8; 512];
+        let read = peer.read(&mut bytes).unwrap();
+        let requests = crate::demux::Demuxer::new().feed(&bytes[..read]);
+        assert_eq!(requests.len(), 1, "a BUSY LOAD was retried on the wire");
+    }
 
     #[test]
     fn notification_poll_yields_without_discarding_a_peripheral_event() {
