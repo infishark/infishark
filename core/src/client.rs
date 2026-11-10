@@ -98,12 +98,13 @@ impl Device {
             }
         }
         let _ = self.stop_current_task();
-        let _ = self.transport.drain_events();
+        self.transport.drain_events_matching(|id| {
+            matches!(id, protocol::EVT_WIFI_DEVICE | protocol::EVT_SCAN_DONE)
+        });
         if let Err(e) = self.command_ok_local(protocol::CMD_WIFI_SCAN, &opts.to_json()) {
             let _ = self.stop_current_task();
             return Err(e);
         }
-        let _ = self.transport.drain_events();
         let mut nets: std::collections::BTreeMap<String, Network> =
             std::collections::BTreeMap::new();
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -111,13 +112,15 @@ impl Device {
             if Instant::now() >= deadline {
                 break;
             }
-            match self.transport.next_event() {
-                Ok((protocol::EVT_WIFI_DEVICE, payload)) => {
+            match self.transport.poll_event_where(|id| {
+                matches!(id, protocol::EVT_WIFI_DEVICE | protocol::EVT_SCAN_DONE)
+            }) {
+                Ok(Some((protocol::EVT_WIFI_DEVICE, payload))) => {
                     if let Ok(n) = serde_json::from_slice::<Network>(&payload) {
                         nets.insert(n.bssid.clone(), n);
                     }
                 }
-                Ok((protocol::EVT_SCAN_DONE, _)) => break,
+                Ok(Some((protocol::EVT_SCAN_DONE, _))) => break,
                 Ok(_) => {}
                 Err(Error::Timeout) => continue,
                 Err(e) => {
@@ -579,6 +582,9 @@ impl Device {
     /// sticks across reports
     pub fn ble_scan(&mut self, opts: &BleScanOpts) -> Result<Vec<BleDevice>> {
         let _ = self.stop_current_task();
+        self.transport.drain_events_matching(|id| {
+            matches!(id, protocol::EVT_BLE_DEVICE | protocol::EVT_SCAN_DONE)
+        });
         let result = self.collect_ble_sightings(opts);
         let _ = self.stop_current_task();
         result
@@ -594,8 +600,10 @@ impl Device {
             if Instant::now() >= deadline {
                 break;
             }
-            match self.transport.next_event() {
-                Ok((protocol::EVT_BLE_DEVICE, payload)) => {
+            match self.transport.poll_event_where(|id| {
+                matches!(id, protocol::EVT_BLE_DEVICE | protocol::EVT_SCAN_DONE)
+            }) {
+                Ok(Some((protocol::EVT_BLE_DEVICE, payload))) => {
                     if let Ok(d) = serde_json::from_slice::<BleDevice>(&payload) {
                         devices
                             .entry(d.address.clone())
@@ -603,7 +611,7 @@ impl Device {
                             .or_insert(d);
                     }
                 }
-                Ok((protocol::EVT_SCAN_DONE, _)) => break,
+                Ok(Some((protocol::EVT_SCAN_DONE, _))) => break,
                 Ok(_) => {}
                 Err(Error::Timeout) => continue,
                 Err(e) => return Err(e),
@@ -751,23 +759,23 @@ impl Device {
     /// Block for the next peripheral event (a central write/connect/subscribe),
     /// returning its JSON tagged with an `event` field.
     pub fn next_ble_event(&mut self) -> Result<serde_json::Value> {
-        loop {
-            let (id, payload) = self.transport.next_event()?;
-            let kind = match id {
-                protocol::EVT_BLE_WRITE => "write",
-                protocol::EVT_BLE_CONNECT => "connect",
-                protocol::EVT_BLE_SUBSCRIBE => "subscribe",
-                protocol::EVT_BLE_HID_OUTPUT => "hid_output",
-                protocol::EVT_BLE_MITM => "mitm",
-                _ => continue,
-            };
-            let mut v: serde_json::Value =
-                serde_json::from_slice(&payload).unwrap_or_else(|_| serde_json::json!({}));
-            if let Some(o) = v.as_object_mut() {
-                o.insert("event".into(), serde_json::json!(kind));
+        fn kind(id: u16) -> Option<&'static str> {
+            match id {
+                protocol::EVT_BLE_WRITE => Some("write"),
+                protocol::EVT_BLE_CONNECT => Some("connect"),
+                protocol::EVT_BLE_SUBSCRIBE => Some("subscribe"),
+                protocol::EVT_BLE_HID_OUTPUT => Some("hid_output"),
+                protocol::EVT_BLE_MITM => Some("mitm"),
+                _ => None,
             }
-            return Ok(v);
         }
+        let (id, payload) = self.transport.next_event_where(|id| kind(id).is_some())?;
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&payload).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(o) = v.as_object_mut() {
+            o.insert("event".into(), serde_json::json!(kind(id).unwrap()));
+        }
+        Ok(v)
     }
 
     /// Connect to a peripheral as a GATT central. Holds the BLE radio until
@@ -963,11 +971,15 @@ impl Device {
         Ok(serde_json::from_slice(&payload)?)
     }
 
-    /// One read-timeout wait. `Ok(None)` on timeout or a non-notify event.
+    /// One polling step: `Ok(None)` on read timeout or when no notification is
+    /// ready yet. Unrelated events remain queued for their own consumers.
     pub fn poll_notification(&mut self) -> Result<Option<GattNotification>> {
-        match self.transport.next_event() {
-            Ok((protocol::EVT_BLE_NOTIFY, payload)) => Ok(Some(serde_json::from_slice(&payload)?)),
-            Ok(_) => Ok(None),
+        match self
+            .transport
+            .poll_event_where(|id| id == protocol::EVT_BLE_NOTIFY)
+        {
+            Ok(Some((_, payload))) => Ok(Some(serde_json::from_slice(&payload)?)),
+            Ok(None) => Ok(None),
             Err(Error::Timeout) => Ok(None),
             Err(e) => Err(e),
         }
@@ -1183,12 +1195,9 @@ impl Device {
     /// Block (bounded by the open timeout) until an event with id `want`
     /// arrives, returning its payload.
     fn wait_for_event(&mut self, want: u16) -> Result<Vec<u8>> {
-        loop {
-            let (id, payload) = self.transport.next_event()?;
-            if id == want {
-                return Ok(payload);
-            }
-        }
+        self.transport
+            .next_event_matching(want)
+            .map(|(_, payload)| payload)
     }
 
     fn json_command(&mut self, opcode: u16, args: &[u8]) -> Result<serde_json::Value> {
@@ -1325,13 +1334,226 @@ mod connect_retry_tests {
 mod notification_during_command_tests {
     use super::*;
     use crate::frame;
-    use std::io::Write;
+    use std::io::{Read, Write};
 
     fn event(id: u16, flags: u8, body: &[u8]) -> Vec<u8> {
         let mut payload = id.to_le_bytes().to_vec();
         payload.push(flags);
         payload.extend_from_slice(body);
         frame::encode(protocol::PKT_EVENT, 0, &payload)
+    }
+
+    fn response(seq: u16, opcode: u16, body: &[u8]) -> Vec<u8> {
+        let mut payload = opcode.to_le_bytes().to_vec();
+        payload.extend([protocol::ERR_OK, protocol::RESP_JSON]);
+        payload.extend_from_slice(body);
+        frame::encode(protocol::PKT_RESPONSE, seq, &payload)
+    }
+
+    fn device_with_wire(wire: &[u8]) -> (Device, serialport::TTYPort) {
+        let (mut peer, mut port) = serialport::TTYPort::pair().unwrap();
+        port.set_timeout(Duration::from_millis(20)).unwrap();
+        peer.write_all(wire).unwrap();
+        (
+            Device {
+                transport: Transport::new_unbuffered(Box::new(port) as Box<dyn SerialPort>),
+                port: "test".into(),
+            },
+            peer,
+        )
+    }
+
+    fn expect_command(peer: &mut serialport::TTYPort, seq: u16, opcode: u16) {
+        let mut demux = crate::demux::Demuxer::new();
+        let mut bytes = [0u8; 512];
+        loop {
+            let read = peer.read(&mut bytes).unwrap();
+            assert!(read > 0);
+            for event in demux.feed(&bytes[..read]) {
+                if let crate::demux::Event::Cli(frame) = event {
+                    assert_eq!(frame.seq, seq);
+                    assert_eq!(frame.typ, protocol::PKT_COMMAND);
+                    assert_eq!(&frame.payload[..2], &opcode.to_le_bytes());
+                    return;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scans_keep_current_same_read_sightings_and_ignore_previous_scan_done() {
+        for ble in [false, true] {
+            let (mut dev, mut peer) = device_with_wire(b"");
+            peer.set_timeout(Duration::from_millis(500)).unwrap();
+            let worker = std::thread::spawn(move || {
+                expect_command(&mut peer, 0, protocol::CMD_STOP);
+                let mut stopped = response(0, protocol::CMD_STOP, b"{}");
+                stopped.extend(event(protocol::EVT_SCAN_DONE, protocol::RESP_JSON, b"{}"));
+                peer.write_all(&stopped).unwrap();
+                let opcode = if ble {
+                    protocol::CMD_BLE_SCAN
+                } else {
+                    protocol::CMD_WIFI_SCAN
+                };
+                expect_command(&mut peer, 1, opcode);
+                let mut scan = response(1, opcode, b"{}");
+                scan.extend(if ble {
+                    event(
+                        protocol::EVT_BLE_DEVICE,
+                        protocol::RESP_JSON,
+                        br#"{"address":"02:10:00:00:00:01","name":"Lab","rssi":-40}"#,
+                    )
+                } else {
+                    event(
+                        protocol::EVT_WIFI_DEVICE,
+                        protocol::RESP_JSON,
+                        br#"{"bssid":"02:10:00:00:00:01","ssid":"Lab","rssi":-40,"channel":1}"#,
+                    )
+                });
+                scan.extend(event(protocol::EVT_SCAN_DONE, protocol::RESP_JSON, b"{}"));
+                peer.write_all(&scan).unwrap();
+                expect_command(&mut peer, 2, protocol::CMD_STOP);
+                peer.write_all(&response(2, protocol::CMD_STOP, b"{}"))
+                    .unwrap();
+            });
+            let count = if ble {
+                dev.ble_scan(&BleScanOpts::default()).unwrap().len()
+            } else {
+                dev.wifi_scan(&WifiScanOpts::default()).unwrap().len()
+            };
+            assert_eq!(count, 1, "current scan events were discarded (ble={ble})");
+            worker.join().unwrap();
+        }
+    }
+
+
+
+    #[test]
+    fn notification_poll_yields_without_discarding_a_peripheral_event() {
+        let wire = event(
+            protocol::EVT_BLE_WRITE,
+            protocol::RESP_JSON,
+            br#"{"handle":13}"#,
+        );
+        let (mut dev, _peer) = device_with_wire(&wire);
+        assert!(dev.poll_notification().unwrap().is_none());
+        assert_eq!(dev.next_ble_event().unwrap()["event"], "write");
+    }
+
+    #[test]
+    fn ble_mitm_start_delivers_complete_progress_and_preserves_other_events() {
+        let mut wire = event(
+            protocol::EVT_BLE_NOTIFY,
+            protocol::RESP_JSON,
+            br#"{"char":"2a19","handle":12,"is_notify":true,"hex":"4f4b"}"#,
+        );
+        wire.extend(event(
+            protocol::EVT_BLE_MITM,
+            protocol::RESP_MORE,
+            b"{\"step\":",
+        ));
+        wire.extend(event(
+            protocol::EVT_BLE_MITM,
+            protocol::RESP_JSON,
+            b"\"clone\"}",
+        ));
+        wire.extend(response(0, protocol::CMD_BLE_MITM, b"{}"));
+        let (mut dev, _peer) = device_with_wire(&wire);
+        let mut progress = Vec::new();
+        dev.ble_mitm_start(&serde_json::json!({"address":"peer"}), |event| {
+            progress.push(event)
+        })
+        .unwrap();
+        assert_eq!(progress, vec![serde_json::json!({"step":"clone"})]);
+        assert_eq!(dev.poll_notification().unwrap().unwrap().hex, "4f4b");
+    }
+
+    #[test]
+    fn wifi_mitm_start_keeps_early_terminal_progress_and_unrelated_events() {
+        let mut wire = response(0, protocol::CMD_STOP, b"{}");
+        wire.extend(event(
+            protocol::EVT_BLE_NOTIFY,
+            protocol::RESP_JSON,
+            br#"{"char":"2a19","handle":12,"is_notify":true,"hex":"4f4b"}"#,
+        ));
+        wire.extend(event(
+            protocol::EVT_WIFI_MITM,
+            protocol::RESP_MORE,
+            b"{\"type\":\"phase\",",
+        ));
+        wire.extend(event(
+            protocol::EVT_WIFI_MITM,
+            protocol::RESP_JSON,
+            b"\"phase\":\"active\"}",
+        ));
+        wire.extend(response(
+            1,
+            protocol::CMD_WIFI_MITM,
+            br#"{"phase":"connecting"}"#,
+        ));
+        let (mut dev, _peer) = device_with_wire(&wire);
+        let opts = crate::wifi_mitm::WifiMitmOpts::new(
+            "Lab",
+            crate::wifi_mitm::WifiUpstream::None { channel: 1 },
+        );
+        let mut progress = Vec::new();
+        let result = dev
+            .wifi_mitm_start(&opts, |event| progress.push(event))
+            .unwrap();
+        assert_eq!(result["phase"], "active");
+        assert_eq!(
+            progress,
+            vec![serde_json::json!({"type":"phase", "phase":"active"})]
+        );
+        assert_eq!(
+            dev.transport.stream_mut().timeout(),
+            Duration::from_millis(20)
+        );
+        assert_eq!(dev.poll_notification().unwrap().unwrap().hex, "4f4b");
+    }
+
+    #[test]
+    fn waiting_for_wifi_tx_retains_unrelated_notifications() {
+        let (mut peer, mut port) = serialport::TTYPort::pair().unwrap();
+        port.set_timeout(Duration::from_millis(20)).unwrap();
+        let mut dev = Device {
+            transport: Transport::new_unbuffered(Box::new(port) as Box<dyn SerialPort>),
+            port: "test".into(),
+        };
+        let mut wire = event(
+            protocol::EVT_BLE_NOTIFY,
+            protocol::RESP_JSON,
+            br#"{"char":"2a19","handle":12,"is_notify":true,"hex":"4f4b"}"#,
+        );
+        wire.extend(event(
+            protocol::EVT_BLE_WRITE,
+            protocol::RESP_JSON,
+            br#"{"handle":13}"#,
+        ));
+        wire.extend(event(
+            protocol::EVT_BLE_NOTIFY,
+            protocol::RESP_JSON,
+            br#"{"char":"2a19","handle":12,"is_notify":true,"hex":"5345434f4e44"}"#,
+        ));
+        wire.extend(event(
+            protocol::EVT_WIFI_TX,
+            protocol::RESP_JSON,
+            br#"{"sent":1,"fail":0,"total":1,"done":true}"#,
+        ));
+        peer.write_all(&wire).unwrap();
+        assert_eq!(dev.wait_wifi_tx().unwrap(), (1, 0, 1, true));
+        assert_eq!(
+            dev.poll_notification()
+                .unwrap()
+                .expect("unrelated notification was lost")
+                .hex,
+            "4f4b"
+        );
+        assert_eq!(dev.next_ble_event().unwrap()["event"], "write");
+        assert_eq!(
+            dev.poll_notification().unwrap().unwrap().hex,
+            "5345434f4e44"
+        );
     }
 
     #[test]
@@ -1355,8 +1577,13 @@ mod notification_during_command_tests {
             };
             wire.extend(event(
                 protocol::EVT_BLE_PAIR,
+                protocol::RESP_MORE,
+                b"{\"step\":",
+            ));
+            wire.extend(event(
+                protocol::EVT_BLE_PAIR,
                 protocol::RESP_JSON,
-                br#"{"step":"pair"}"#,
+                b"\"pair\"}",
             ));
             let mut ack = protocol::CMD_BLE_GATT_WRITE.to_le_bytes().to_vec();
             ack.extend([protocol::ERR_OK, 0]);

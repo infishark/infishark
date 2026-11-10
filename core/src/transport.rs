@@ -166,11 +166,12 @@ impl<S: Read + Write> Transport<S> {
         &mut self.stream
     }
 
-    /// Discard routed events, including their partial assemblies. Frames already
-    /// demuxed into the inbox remain for the next reader. No stream read or
-    /// partial wire-frame reset is performed.
+    /// Discard all routed events, including partial assemblies, and EVENT
+    /// frames already demuxed into the inbox. Does not read the stream or reset
+    /// a partial wire frame in the demuxer; those bytes are not yet an event.
     pub fn drain_events(&mut self) {
         self.events.discard_matching(|_| true);
+        self.inbox.retain(|frame| frame.typ != PKT_EVENT);
     }
 
     /// Reset only selected event kinds, preserving other workflows' events.
@@ -517,6 +518,67 @@ mod tests {
     }
 
     #[test]
+    fn watched_events_are_reassembled_and_delivered_in_start_order() {
+        let mut wire = event(1, RESP_JSON | RESP_MORE, b"{");
+        wire.extend(event(2, RESP_JSON, b"second"));
+        wire.extend(event(1, RESP_JSON, b"}"));
+        wire.extend(resp(0, CMD_DEVICE_INFO, ERR_OK, RESP_JSON, b"{}"));
+        let mut transport = Transport::new(MockStream::new(wire));
+        let mut seen = Vec::new();
+        transport
+            .transact_with_events(CMD_DEVICE_INFO, b"", |id, body| {
+                seen.push((id, body.to_vec()));
+            })
+            .unwrap();
+        assert_eq!(seen, vec![(1, b"{}".to_vec()), (2, b"second".to_vec())]);
+    }
+
+    #[test]
+    fn response_assembly_rejects_wrong_opcode_or_changed_chunk_metadata() {
+        for watched in [false, true] {
+            for (cmd, error, flags, packet_type) in [
+                (CMD_WIFI_SCAN, ERR_OK, RESP_JSON, PKT_RESPONSE),
+                (CMD_DEVICE_INFO, ERR_BUSY, RESP_JSON, PKT_RESPONSE),
+                (
+                    CMD_DEVICE_INFO,
+                    ERR_OK,
+                    crate::protocol::RESP_BINARY,
+                    PKT_RESPONSE,
+                ),
+                (CMD_DEVICE_INFO, ERR_OK, RESP_JSON, PKT_ERROR),
+            ] {
+                let mut wire = resp(0, CMD_DEVICE_INFO, ERR_OK, RESP_JSON | RESP_MORE, b"{");
+                let mut payload = cmd.to_le_bytes().to_vec();
+                payload.extend([error, flags, b'}']);
+                wire.extend(frame::encode(packet_type, 0, &payload));
+                let mut transport = Transport::new(MockStream::new(wire));
+                let result = if watched {
+                    transport.transact_with_events(CMD_DEVICE_INFO, b"", |_, _| {})
+                } else {
+                    transport.transact(CMD_DEVICE_INFO, b"")
+                };
+                assert!(result.is_err(), "mismatched response metadata was accepted");
+            }
+        }
+    }
+
+    #[test]
+    fn first_response_opcode_is_validated_in_every_transaction_mode() {
+        for mode in 0..3 {
+            let wire = resp(0, CMD_WIFI_SCAN, ERR_OK, RESP_JSON, b"{}");
+            let mut transport = Transport::new(MockStream::new(wire));
+            let error = match mode {
+                0 => transport.transact(CMD_DEVICE_INFO, b"").unwrap_err(),
+                1 => transport
+                    .transact_with_events(CMD_DEVICE_INFO, b"", |_, _| {})
+                    .unwrap_err(),
+                _ => transport.transact_chunk(CMD_DEVICE_INFO, b"").unwrap_err(),
+            };
+            assert!(error.to_string().contains("opcode mismatch"));
+        }
+    }
+
+    #[test]
     fn transact_buffers_interleaved_event_and_still_correlates() {
         // An unsolicited EVENT (different seq) arrives before the response.
         let mut ev_payload = Vec::new();
@@ -633,7 +695,7 @@ mod tests {
             assert_eq!(t.events.len(), MAX_BUFFERED_EVENTS);
         }
         t.drain_events();
-        assert_eq!(t.next_event().unwrap(), (2, b"{}".to_vec()));
+        assert!(matches!(t.next_event(), Err(Error::Closed)));
     }
 
     #[test]
@@ -660,6 +722,181 @@ mod tests {
         assert_eq!(t.next_event().unwrap(), (1, b"{}".to_vec()));
         assert_eq!(t.next_event().unwrap(), (2, b"2".to_vec()));
         assert_eq!(t.next_event().unwrap(), (3, b"3".to_vec()));
+    }
+
+    #[test]
+    fn selective_wait_survives_timeout_and_intervening_command_without_reordering() {
+        enum ReadStep {
+            Bytes(Cursor<Vec<u8>>),
+            Timeout,
+        }
+        struct ScriptedStream(VecDeque<ReadStep>);
+        impl Read for ScriptedStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                loop {
+                    match self.0.front_mut() {
+                        Some(ReadStep::Bytes(bytes)) => {
+                            let read = bytes.read(buf)?;
+                            if read > 0 {
+                                return Ok(read);
+                            }
+                            self.0.pop_front();
+                        }
+                        Some(ReadStep::Timeout) => {
+                            self.0.pop_front();
+                            return Err(ErrorKind::TimedOut.into());
+                        }
+                        None => return Ok(0),
+                    }
+                }
+            }
+        }
+        impl Write for ScriptedStream {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut before_timeout = event(1, RESP_MORE, b"first ");
+        before_timeout.extend(event(2, RESP_JSON, b"unrelated"));
+        let mut after_timeout = event(1, RESP_JSON, b"event");
+        after_timeout.extend(event(1, RESP_JSON, b"second event"));
+        after_timeout.extend(event(3, RESP_JSON, b"third kind"));
+        after_timeout.extend(resp(0, CMD_DEVICE_INFO, ERR_OK, RESP_JSON, b"{}"));
+        let stream = ScriptedStream(VecDeque::from([
+            ReadStep::Bytes(Cursor::new(before_timeout)),
+            ReadStep::Timeout,
+            ReadStep::Bytes(Cursor::new(after_timeout)),
+        ]));
+        let mut transport = Transport::new(stream);
+        assert!(matches!(
+            transport.next_event_matching(1),
+            Err(Error::Timeout)
+        ));
+        assert_eq!(transport.next_event_matching(2).unwrap().1, b"unrelated");
+        transport.transact(CMD_DEVICE_INFO, b"").unwrap();
+        assert_eq!(transport.next_event_matching(1).unwrap().1, b"first event");
+        assert_eq!(transport.next_event_matching(1).unwrap().1, b"second event");
+        assert_eq!(transport.next_event().unwrap(), (3, b"third kind".to_vec()));
+    }
+
+    #[test]
+    fn drain_resets_partial_assemblies_and_already_demuxed_events() {
+        let mut wire = event(1, RESP_MORE, b"discard me");
+        wire.extend(resp(0, CMD_DEVICE_INFO, ERR_OK, RESP_JSON, b"{}"));
+        wire.extend(event(2, RESP_JSON, b"already in inbox"));
+        let mut transport = Transport::new(MockStream::new(wire));
+        transport.transact(CMD_DEVICE_INFO, b"").unwrap();
+        transport.drain_events();
+        transport
+            .stream
+            .to_read
+            .get_mut()
+            .extend(event(1, RESP_JSON, b"new event"));
+        assert_eq!(transport.next_event().unwrap(), (1, b"new event".to_vec()));
+        assert!(matches!(transport.next_event(), Err(Error::Closed)));
+    }
+
+    #[test]
+    fn selective_drain_preserves_other_workflows_and_resets_matching_partial() {
+        let mut wire = event(1, RESP_MORE, b"old ");
+        wire.extend(event(2, RESP_JSON, b"keep me"));
+        wire.extend(resp(0, CMD_DEVICE_INFO, ERR_OK, RESP_JSON, b"{}"));
+        wire.extend(event(1, RESP_JSON, b"already in inbox"));
+        let mut transport = Transport::new(MockStream::new(wire));
+        transport.transact(CMD_DEVICE_INFO, b"").unwrap();
+        transport.drain_events_matching(|id| id == 1);
+        transport
+            .stream
+            .to_read
+            .get_mut()
+            .extend(event(1, RESP_JSON, b"new"));
+        assert_eq!(transport.next_event().unwrap(), (2, b"keep me".to_vec()));
+        assert_eq!(transport.next_event().unwrap(), (1, b"new".to_vec()));
+    }
+
+    #[test]
+    fn watched_fragment_crossing_the_ack_remains_available_to_waiters() {
+        let mut wire = event(1, RESP_MORE, b"{");
+        wire.extend(resp(0, CMD_DEVICE_INFO, ERR_OK, RESP_JSON, b"{}"));
+        wire.extend(event(1, RESP_JSON, b"}"));
+        let mut transport = Transport::new(MockStream::new(wire));
+        let mut callbacks = 0;
+        transport
+            .transact_with_events(CMD_DEVICE_INFO, b"", |_, _| callbacks += 1)
+            .unwrap();
+        assert_eq!(callbacks, 0, "a partial event must not reach the callback");
+        assert_eq!(transport.next_event().unwrap(), (1, b"{}".to_vec()));
+    }
+
+    #[test]
+    fn new_command_does_not_replay_buffered_progress_from_earlier_work() {
+        for partial in [false, true] {
+            let mut wire = event(1, if partial { RESP_MORE } else { RESP_JSON }, b"old");
+            wire.extend(resp(0, CMD_DEVICE_INFO, ERR_OK, RESP_JSON, b"{}"));
+            let mut transport = Transport::new(MockStream::new(wire));
+            transport.transact(CMD_DEVICE_INFO, b"").unwrap();
+            if partial {
+                transport
+                    .stream
+                    .to_read
+                    .get_mut()
+                    .extend(event(1, RESP_JSON, b" progress"));
+                transport
+                    .stream
+                    .to_read
+                    .get_mut()
+                    .extend(event(1, RESP_JSON, b"new progress"));
+            }
+            transport.stream.to_read.get_mut().extend(resp(
+                1,
+                CMD_DEVICE_INFO,
+                ERR_OK,
+                RESP_JSON,
+                b"{}",
+            ));
+            let mut seen = Vec::new();
+            transport
+                .transact_watching(
+                    CMD_DEVICE_INFO,
+                    b"",
+                    |id| id == 1,
+                    |_, body| seen.push(body.to_vec()),
+                )
+                .unwrap();
+            if partial {
+                assert_eq!(seen, vec![b"new progress".to_vec()]);
+                assert_eq!(
+                    transport.next_event().unwrap(),
+                    (1, b"old progress".to_vec())
+                );
+            } else {
+                assert!(seen.is_empty());
+                assert_eq!(transport.next_event().unwrap(), (1, b"old".to_vec()));
+            }
+        }
+    }
+
+    #[test]
+    fn eof_delivers_ready_events_behind_an_unfinished_event_before_closed() {
+        let mut wire = event(1, RESP_MORE, b"unfinished");
+        wire.extend(event(2, RESP_JSON, b"second"));
+        wire.extend(event(3, RESP_JSON, b"third"));
+        let mut transport = Transport::new(MockStream::new(wire));
+        assert_eq!(transport.next_event().unwrap(), (2, b"second".to_vec()));
+        assert_eq!(transport.next_event().unwrap(), (3, b"third".to_vec()));
+        assert!(matches!(transport.next_event(), Err(Error::Closed)));
+        transport
+            .stream
+            .to_read
+            .get_mut()
+            .extend(event(1, RESP_JSON, b" resumed"));
+        assert_eq!(
+            transport.next_event().unwrap(),
+            (1, b"unfinished resumed".to_vec())
+        );
     }
 
     #[test]
@@ -692,66 +929,5 @@ mod tests {
         }
         let mut t = Transport::new(OnceThenTimeout { hit: false });
         assert!(matches!(t.next_inbound(), Err(Error::Interrupted)));
-    }
-
-    #[test]
-    fn response_assembly_rejects_wrong_opcode_or_changed_chunk_metadata() {
-        for watched in [false, true] {
-            for (cmd, error, flags, packet_type) in [
-                (CMD_WIFI_SCAN, ERR_OK, RESP_JSON, PKT_RESPONSE),
-                (CMD_DEVICE_INFO, ERR_BUSY, RESP_JSON, PKT_RESPONSE),
-                (
-                    CMD_DEVICE_INFO,
-                    ERR_OK,
-                    crate::protocol::RESP_BINARY,
-                    PKT_RESPONSE,
-                ),
-                (CMD_DEVICE_INFO, ERR_OK, RESP_JSON, PKT_ERROR),
-            ] {
-                let mut wire = resp(0, CMD_DEVICE_INFO, ERR_OK, RESP_JSON | RESP_MORE, b"{");
-                let mut payload = cmd.to_le_bytes().to_vec();
-                payload.extend([error, flags, b'}']);
-                wire.extend(frame::encode(packet_type, 0, &payload));
-                let mut transport = Transport::new(MockStream::new(wire));
-                let result = if watched {
-                    transport.transact_with_events(CMD_DEVICE_INFO, b"", |_, _| {})
-                } else {
-                    transport.transact(CMD_DEVICE_INFO, b"")
-                };
-                assert!(result.is_err(), "mismatched response metadata was accepted");
-            }
-        }
-    }
-
-    #[test]
-    fn first_response_opcode_is_validated_in_every_transaction_mode() {
-        for mode in 0..3 {
-            let wire = resp(0, CMD_WIFI_SCAN, ERR_OK, RESP_JSON, b"{}");
-            let mut transport = Transport::new(MockStream::new(wire));
-            let error = match mode {
-                0 => transport.transact(CMD_DEVICE_INFO, b"").unwrap_err(),
-                1 => transport
-                    .transact_with_events(CMD_DEVICE_INFO, b"", |_, _| {})
-                    .unwrap_err(),
-                _ => transport.transact_chunk(CMD_DEVICE_INFO, b"").unwrap_err(),
-            };
-            assert!(error.to_string().contains("opcode mismatch"));
-        }
-    }
-
-    #[test]
-    fn watched_events_are_reassembled_and_delivered_in_start_order() {
-        let mut wire = event(1, RESP_JSON | RESP_MORE, b"{");
-        wire.extend(event(2, RESP_JSON, b"second"));
-        wire.extend(event(1, RESP_JSON, b"}"));
-        wire.extend(resp(0, CMD_DEVICE_INFO, ERR_OK, RESP_JSON, b"{}"));
-        let mut transport = Transport::new(MockStream::new(wire));
-        let mut seen = Vec::new();
-        transport
-            .transact_with_events(CMD_DEVICE_INFO, b"", |id, body| {
-                seen.push((id, body.to_vec()));
-            })
-            .unwrap();
-        assert_eq!(seen, vec![(1, b"{}".to_vec()), (2, b"second".to_vec())]);
     }
 }
