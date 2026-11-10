@@ -38,6 +38,88 @@ impl Response {
 const MAX_REASSEMBLY: usize = 4 * 1024 * 1024;
 const MAX_BUFFERED_EVENTS: usize = 1024;
 
+#[derive(Clone, Copy)]
+enum ResponseMode {
+    Whole,
+    FirstChunk,
+}
+
+struct ResponseChunks {
+    header: ResponseHeader,
+    packet_type: u8,
+    body: Vec<u8>,
+}
+
+enum ResponsePhase {
+    Awaiting,
+    Receiving(ResponseChunks),
+    Complete,
+}
+
+struct ResponseAssembler {
+    opcode: u16,
+    mode: ResponseMode,
+    phase: ResponsePhase,
+}
+
+impl ResponseAssembler {
+    fn new(opcode: u16, mode: ResponseMode) -> Self {
+        Self {
+            opcode,
+            mode,
+            phase: ResponsePhase::Awaiting,
+        }
+    }
+
+    fn push(&mut self, frame: &Frame) -> Result<Option<(ResponseHeader, Vec<u8>)>> {
+        let Some((header, body)) = parse_response_header(&frame.payload) else {
+            bail!("malformed response header (seq {})", frame.seq);
+        };
+        if header.cmd != self.opcode {
+            bail!(
+                "response opcode mismatch: expected {:#06x}, got {:#06x}",
+                self.opcode,
+                header.cmd
+            );
+        }
+        match &mut self.phase {
+            ResponsePhase::Awaiting => {
+                self.phase = ResponsePhase::Receiving(ResponseChunks {
+                    header,
+                    packet_type: frame.typ,
+                    body: Vec::new(),
+                });
+            }
+            ResponsePhase::Receiving(chunks) => {
+                if header.error != chunks.header.error
+                    || header.flags & !RESP_MORE != chunks.header.flags & !RESP_MORE
+                    || frame.typ != chunks.packet_type
+                {
+                    bail!("response chunk metadata changed (seq {})", frame.seq);
+                }
+            }
+            ResponsePhase::Complete => bail!("response already complete"),
+        }
+        let ResponsePhase::Receiving(chunks) = &mut self.phase else {
+            unreachable!("a valid response starts receiving");
+        };
+        if chunks.body.len() + body.len() > MAX_REASSEMBLY {
+            bail!("response reassembly exceeded {MAX_REASSEMBLY} bytes");
+        }
+        chunks.body.extend_from_slice(body);
+        chunks.header.flags = header.flags;
+        if matches!(self.mode, ResponseMode::FirstChunk) || !header.has_more() {
+            let ResponsePhase::Receiving(chunks) =
+                std::mem::replace(&mut self.phase, ResponsePhase::Complete)
+            else {
+                unreachable!("only receiving responses can complete");
+            };
+            return Ok(Some((chunks.header, chunks.body)));
+        }
+        Ok(None)
+    }
+}
+
 pub struct Transport<S> {
     stream: S,
     flush_writes: bool,
@@ -214,36 +296,19 @@ impl<S: Read + Write> Transport<S> {
     /// reassembled response.
     pub fn transact(&mut self, opcode: u16, args: &[u8]) -> Result<Response> {
         let seq = self.send_command(opcode, args)?;
-
-        let mut acc: Vec<u8> = Vec::new();
-        let mut cmd = opcode;
-        let mut error = ERR_OK;
-        let mut have_header = false;
+        let mut response = ResponseAssembler::new(opcode, ResponseMode::Whole);
         loop {
-            let f = self.next_inbound()?;
-            if (f.typ == PKT_RESPONSE || f.typ == PKT_ERROR) && f.seq == seq {
-                let Some((h, data)) = parse_response_header(&f.payload) else {
-                    bail!("malformed response header (seq {seq})");
-                };
-                if !have_header {
-                    cmd = h.cmd;
-                    error = h.error;
-                    have_header = true;
-                }
-                acc.extend_from_slice(data);
-                if acc.len() > MAX_REASSEMBLY {
-                    bail!("response reassembly exceeded {MAX_REASSEMBLY} bytes");
-                }
-                if !h.has_more() {
+            let frame = self.next_inbound()?;
+            if (frame.typ == PKT_RESPONSE || frame.typ == PKT_ERROR) && frame.seq == seq {
+                if let Some((header, body)) = response.push(&frame)? {
                     return Ok(Response {
-                        cmd,
-                        error,
-                        body: acc,
+                        cmd: header.cmd,
+                        error: header.error,
+                        body,
                     });
                 }
             } else {
-                // Unsolicited event or out-of-band frame: keep it, keep waiting.
-                self.buffer_event(f)?;
+                self.buffer_event(frame)?;
             }
         }
     }
@@ -273,40 +338,24 @@ impl<S: Read + Write> Transport<S> {
         mut on_event: impl FnMut(u16, &[u8]) -> bool,
     ) -> Result<Response> {
         let seq = self.send_command(opcode, args)?;
-
-        let mut acc: Vec<u8> = Vec::new();
-        let mut cmd = opcode;
-        let mut error = ERR_OK;
-        let mut have_header = false;
+        let mut response = ResponseAssembler::new(opcode, ResponseMode::Whole);
         loop {
-            let f = self.next_inbound()?;
-            if (f.typ == PKT_RESPONSE || f.typ == PKT_ERROR) && f.seq == seq {
-                let Some((h, data)) = parse_response_header(&f.payload) else {
-                    bail!("malformed response header (seq {seq})");
-                };
-                if !have_header {
-                    cmd = h.cmd;
-                    error = h.error;
-                    have_header = true;
-                }
-                acc.extend_from_slice(data);
-                if acc.len() > MAX_REASSEMBLY {
-                    bail!("response reassembly exceeded {MAX_REASSEMBLY} bytes");
-                }
-                if !h.has_more() {
+            let frame = self.next_inbound()?;
+            if (frame.typ == PKT_RESPONSE || frame.typ == PKT_ERROR) && frame.seq == seq {
+                if let Some((header, body)) = response.push(&frame)? {
                     return Ok(Response {
-                        cmd,
-                        error,
-                        body: acc,
+                        cmd: header.cmd,
+                        error: header.error,
+                        body,
                     });
                 }
-            } else if f.typ == PKT_EVENT && f.payload.len() >= 3 {
-                let id = u16::from_le_bytes([f.payload[0], f.payload[1]]);
-                if !on_event(id, &f.payload[3..]) {
-                    self.buffer_event(f)?;
+            } else if frame.typ == PKT_EVENT && frame.payload.len() >= 3 {
+                let id = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+                if !on_event(id, &frame.payload[3..]) {
+                    self.buffer_event(frame)?;
                 }
             } else {
-                self.buffer_event(f)?;
+                self.buffer_event(frame)?;
             }
         }
     }
@@ -318,15 +367,16 @@ impl<S: Read + Write> Transport<S> {
         args: &[u8],
     ) -> Result<(ResponseHeader, Vec<u8>)> {
         let seq = self.send_command(opcode, args)?;
+        let mut response = ResponseAssembler::new(opcode, ResponseMode::FirstChunk);
         loop {
-            let f = self.next_inbound()?;
-            if (f.typ == PKT_RESPONSE || f.typ == PKT_ERROR) && f.seq == seq {
-                let Some((h, data)) = parse_response_header(&f.payload) else {
-                    bail!("malformed response header (seq {seq})");
-                };
-                return Ok((h, data.to_vec()));
+            let frame = self.next_inbound()?;
+            if (frame.typ == PKT_RESPONSE || frame.typ == PKT_ERROR) && frame.seq == seq {
+                if let Some(complete) = response.push(&frame)? {
+                    return Ok(complete);
+                }
+            } else {
+                self.buffer_event(frame)?;
             }
-            self.buffer_event(f)?;
         }
     }
 }
@@ -647,5 +697,50 @@ mod tests {
         }
         let mut t = Transport::new(OnceThenTimeout { hit: false });
         assert!(matches!(t.next_inbound(), Err(Error::Interrupted)));
+    }
+
+    #[test]
+    fn response_assembly_rejects_wrong_opcode_or_changed_chunk_metadata() {
+        for watched in [false, true] {
+            for (cmd, error, flags, packet_type) in [
+                (CMD_WIFI_SCAN, ERR_OK, RESP_JSON, PKT_RESPONSE),
+                (CMD_DEVICE_INFO, ERR_BUSY, RESP_JSON, PKT_RESPONSE),
+                (
+                    CMD_DEVICE_INFO,
+                    ERR_OK,
+                    crate::protocol::RESP_BINARY,
+                    PKT_RESPONSE,
+                ),
+                (CMD_DEVICE_INFO, ERR_OK, RESP_JSON, PKT_ERROR),
+            ] {
+                let mut wire = resp(0, CMD_DEVICE_INFO, ERR_OK, RESP_JSON | RESP_MORE, b"{");
+                let mut payload = cmd.to_le_bytes().to_vec();
+                payload.extend([error, flags, b'}']);
+                wire.extend(frame::encode(packet_type, 0, &payload));
+                let mut transport = Transport::new(MockStream::new(wire));
+                let result = if watched {
+                    transport.transact_with_events(CMD_DEVICE_INFO, b"", |_, _| {})
+                } else {
+                    transport.transact(CMD_DEVICE_INFO, b"")
+                };
+                assert!(result.is_err(), "mismatched response metadata was accepted");
+            }
+        }
+    }
+
+    #[test]
+    fn first_response_opcode_is_validated_in_every_transaction_mode() {
+        for mode in 0..3 {
+            let wire = resp(0, CMD_WIFI_SCAN, ERR_OK, RESP_JSON, b"{}");
+            let mut transport = Transport::new(MockStream::new(wire));
+            let error = match mode {
+                0 => transport.transact(CMD_DEVICE_INFO, b"").unwrap_err(),
+                1 => transport
+                    .transact_with_events(CMD_DEVICE_INFO, b"", |_, _| {})
+                    .unwrap_err(),
+                _ => transport.transact_chunk(CMD_DEVICE_INFO, b"").unwrap_err(),
+            };
+            assert!(error.to_string().contains("opcode mismatch"));
+        }
     }
 }
