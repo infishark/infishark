@@ -202,6 +202,44 @@ mod linux {
         }
     }
 
+    struct ReportCleanup<'a, D, S: FnMut(&mut D, &serde_json::Value) -> Result<()>> {
+        dev: &'a mut D,
+        reports: Vec<serde_json::Value>,
+        send: S,
+    }
+
+    impl<D, S: FnMut(&mut D, &serde_json::Value) -> Result<()>> ReportCleanup<'_, D, S> {
+        fn release(&mut self) -> Result<()> {
+            let mut first_error = None;
+            for report in std::mem::take(&mut self.reports) {
+                if let Err(error) = (self.send)(self.dev, &report) {
+                    first_error.get_or_insert(error);
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        }
+    }
+
+    impl<D, S: FnMut(&mut D, &serde_json::Value) -> Result<()>> Drop for ReportCleanup<'_, D, S> {
+        fn drop(&mut self) {
+            let _ = self.release();
+        }
+    }
+
+    fn with_report_cleanup<D>(
+        dev: &mut D,
+        reports: Vec<serde_json::Value>,
+        send: impl FnMut(&mut D, &serde_json::Value) -> Result<()>,
+        forward: impl FnOnce(&mut D) -> Result<()>,
+    ) -> Result<()> {
+        let mut cleanup = ReportCleanup { dev, reports, send };
+        let result = forward(cleanup.dev);
+        let released = cleanup.release();
+        // Every neutral report is attempted, while a forwarding failure keeps
+        // its original error (including cancellation).
+        result.and(released)
+    }
+
     pub fn run(mut dev: Device, opts: BridgeOpts) -> Result<()> {
         let hotkey = parse_hotkey(&opts.release)?;
         let selected = resolve_devices(&opts)?;
@@ -274,143 +312,156 @@ mod linux {
             opts.release
         );
 
-        let mut pressed: BTreeSet<u16> = BTreeSet::new();
-        let mut pollfds: Vec<libc::pollfd> = grabs
-            .iter()
-            .map(|g| libc::pollfd {
-                fd: g.file.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .collect();
-        let mut buf = [0u8; EVENT_SIZE * 64];
+        let releases = [
+            has_kbd.then(|| kb.release_json()),
+            has_mouse.then(|| ms.release_json()),
+            has_gp.then(|| gp.release_json()),
+            has_tablet.then(|| tb.release_json()),
+            has_system.then(|| sy.release_json()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        with_report_cleanup(
+            &mut dev,
+            releases,
+            |dev, report| dev.ble_hid_send(report).map_err(Into::into),
+            |mut dev| {
+                let mut pressed: BTreeSet<u16> = BTreeSet::new();
+                let mut pollfds: Vec<libc::pollfd> = grabs
+                    .iter()
+                    .map(|g| libc::pollfd {
+                        fd: g.file.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    })
+                    .collect();
+                let mut buf = [0u8; EVENT_SIZE * 64];
 
-        install_sigint();
-        'ev: loop {
-            if !RUNNING.load(Ordering::SeqCst) {
-                break 'ev;
-            }
-            let n = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 200) };
-            if n < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(e.into());
-            }
-            if n == 0 {
-                if has_mouse {
-                    ms.flush(&mut dev, true)?; // idle tick: emit any pending motion
-                }
-                continue;
-            }
-            for i in 0..pollfds.len() {
-                if pollfds[i].revents & libc::POLLIN == 0 {
-                    continue;
-                }
-                let src = grabs[i].class;
-                let read = unsafe {
-                    libc::read(
-                        pollfds[i].fd,
-                        buf.as_mut_ptr() as *mut libc::c_void,
-                        buf.len(),
-                    )
-                };
-                if read <= 0 {
-                    continue;
-                }
-                for ev in buf[..read as usize].chunks_exact(EVENT_SIZE) {
-                    let etype = u16::from_ne_bytes([ev[16], ev[17]]);
-                    let code = u16::from_ne_bytes([ev[18], ev[19]]);
-                    let value = i32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]);
-                    match etype {
-                        EV_KEY
-                            if src == HidClass::Mouse
-                                && (BTN_LEFT..=BTN_MIDDLE).contains(&code)
-                                && has_mouse =>
-                        {
-                            ms.button(code, value != 0);
+                install_sigint();
+                'ev: loop {
+                    if !RUNNING.load(Ordering::SeqCst) {
+                        break 'ev;
+                    }
+                    let n = unsafe {
+                        libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 200)
+                    };
+                    if n < 0 {
+                        let e = std::io::Error::last_os_error();
+                        if e.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
                         }
-                        EV_KEY if src == HidClass::Mouse && code == BTN_TOUCH && has_mouse => {
-                            ms.touch(value != 0)
+                        return Err(e.into());
+                    }
+                    if n == 0 {
+                        if has_mouse {
+                            ms.flush(&mut dev, true)?; // idle tick: emit any pending motion
                         }
-                        EV_KEY
-                            if src == HidClass::Mouse
-                                && code == BTN_TOOL_DOUBLETAP
-                                && has_mouse =>
-                        {
-                            ms.two_finger(value != 0);
+                        continue;
+                    }
+                    for i in 0..pollfds.len() {
+                        if pollfds[i].revents & libc::POLLIN == 0 {
+                            continue;
                         }
-                        EV_KEY
-                            if src == HidClass::Gamepad
-                                && (BTN_GAMEPAD_LO..=BTN_GAMEPAD_HI).contains(&code)
-                                && has_gp =>
-                        {
-                            gp.button(code, value != 0);
+                        let src = grabs[i].class;
+                        let read = unsafe {
+                            libc::read(
+                                pollfds[i].fd,
+                                buf.as_mut_ptr() as *mut libc::c_void,
+                                buf.len(),
+                            )
+                        };
+                        if read <= 0 {
+                            continue;
                         }
-                        EV_KEY
-                            if src == HidClass::Tablet
-                                && (code == BTN_TOUCH || code == BTN_TOOL_PEN)
-                                && has_tablet =>
-                        {
-                            tb.key(code, value != 0);
-                        }
-                        EV_KEY
-                            if src == HidClass::System
-                                && matches!(code, KEY_POWER | KEY_SLEEP | KEY_WAKEUP)
-                                && has_system =>
-                        {
-                            sy.key(code, value != 0);
-                        }
-                        EV_KEY => {
-                            if value == 1 {
-                                pressed.insert(code);
-                                if hotkey.iter().all(|k| pressed.contains(k)) {
-                                    break 'ev;
+                        for ev in buf[..read as usize].chunks_exact(EVENT_SIZE) {
+                            let etype = u16::from_ne_bytes([ev[16], ev[17]]);
+                            let code = u16::from_ne_bytes([ev[18], ev[19]]);
+                            let value = i32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]);
+                            match etype {
+                                EV_KEY
+                                    if src == HidClass::Mouse
+                                        && (BTN_LEFT..=BTN_MIDDLE).contains(&code)
+                                        && has_mouse =>
+                                {
+                                    ms.button(code, value != 0);
                                 }
-                            } else if value == 0 {
-                                pressed.remove(&code);
-                            }
-                            if has_kbd && value != 2 && kb.apply(code, value == 1) {
-                                dev.ble_hid_send(&kb.report_json())?;
+                                EV_KEY
+                                    if src == HidClass::Mouse && code == BTN_TOUCH && has_mouse =>
+                                {
+                                    ms.touch(value != 0)
+                                }
+                                EV_KEY
+                                    if src == HidClass::Mouse
+                                        && code == BTN_TOOL_DOUBLETAP
+                                        && has_mouse =>
+                                {
+                                    ms.two_finger(value != 0);
+                                }
+                                EV_KEY
+                                    if src == HidClass::Gamepad
+                                        && (BTN_GAMEPAD_LO..=BTN_GAMEPAD_HI).contains(&code)
+                                        && has_gp =>
+                                {
+                                    gp.button(code, value != 0);
+                                }
+                                EV_KEY
+                                    if src == HidClass::Tablet
+                                        && (code == BTN_TOUCH || code == BTN_TOOL_PEN)
+                                        && has_tablet =>
+                                {
+                                    tb.key(code, value != 0);
+                                }
+                                EV_KEY
+                                    if src == HidClass::System
+                                        && matches!(code, KEY_POWER | KEY_SLEEP | KEY_WAKEUP)
+                                        && has_system =>
+                                {
+                                    sy.key(code, value != 0);
+                                }
+                                EV_KEY => {
+                                    if value == 1 {
+                                        pressed.insert(code);
+                                        if hotkey.iter().all(|k| pressed.contains(k)) {
+                                            break 'ev;
+                                        }
+                                    } else if value == 0 {
+                                        pressed.remove(&code);
+                                    }
+                                    if has_kbd && value != 2 && kb.apply(code, value == 1) {
+                                        dev.ble_hid_send(&kb.report_json())?;
+                                    }
+                                }
+                                EV_REL if src == HidClass::Mouse && has_mouse => {
+                                    ms.rel(code, value)
+                                }
+                                EV_ABS if src == HidClass::Gamepad && has_gp => {
+                                    gp.axis(code, value)
+                                }
+                                EV_ABS if src == HidClass::Tablet && has_tablet => {
+                                    tb.abs(code, value)
+                                }
+                                EV_ABS if src == HidClass::Mouse && has_mouse => {
+                                    ms.abs(code, value)
+                                }
+                                EV_SYN if code == 0 => match src {
+                                    HidClass::Gamepad if has_gp => gp.flush(&mut dev)?,
+                                    HidClass::Tablet if has_tablet => tb.flush(&mut dev)?,
+                                    HidClass::System if has_system => sy.flush(&mut dev)?,
+                                    _ if has_mouse => {
+                                        ms.apply_touch();
+                                        ms.flush(&mut dev, false)?;
+                                    }
+                                    _ => {}
+                                },
+                                _ => {}
                             }
                         }
-                        EV_REL if src == HidClass::Mouse && has_mouse => ms.rel(code, value),
-                        EV_ABS if src == HidClass::Gamepad && has_gp => gp.axis(code, value),
-                        EV_ABS if src == HidClass::Tablet && has_tablet => tb.abs(code, value),
-                        EV_ABS if src == HidClass::Mouse && has_mouse => ms.abs(code, value),
-                        EV_SYN if code == 0 => match src {
-                            HidClass::Gamepad if has_gp => gp.flush(&mut dev)?,
-                            HidClass::Tablet if has_tablet => tb.flush(&mut dev)?,
-                            HidClass::System if has_system => sy.flush(&mut dev)?,
-                            _ if has_mouse => {
-                                ms.apply_touch();
-                                ms.flush(&mut dev, false)?;
-                            }
-                            _ => {}
-                        },
-                        _ => {}
                     }
                 }
-            }
-        }
-        // Reached on the release hotkey or Ctrl-C: leave nothing held on the central.
-        if has_kbd {
-            dev.ble_hid_send(&kb.release_json())?;
-        }
-        if has_mouse {
-            dev.ble_hid_send(&ms.release_json())?;
-        }
-        if has_gp {
-            dev.ble_hid_send(&gp.release_json())?;
-        }
-        if has_tablet {
-            dev.ble_hid_send(&tb.release_json())?;
-        }
-        if has_system {
-            dev.ble_hid_send(&sy.release_json())?;
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     fn any_key_down(fd: RawFd) -> bool {
@@ -1116,5 +1167,71 @@ mod linux {
             119 => 0x48,                         // Pause
             _ => return None,
         })
+    }
+
+    #[cfg(test)]
+    mod cleanup_tests {
+        use super::*;
+
+        #[derive(Default)]
+        struct Peer {
+            sent: Vec<serde_json::Value>,
+            fail_calls: Vec<usize>,
+        }
+
+        impl Peer {
+            fn send(&mut self, report: &serde_json::Value) -> Result<()> {
+                self.sent.push(report.clone());
+                if self.fail_calls.contains(&self.sent.len()) {
+                    bail!("send {} failed", self.sent.len());
+                }
+                Ok(())
+            }
+        }
+
+        fn releases() -> Vec<serde_json::Value> {
+            vec![input_report(1, &[0; 8]), input_report(2, &[0; 4])]
+        }
+
+        #[test]
+        fn forwarding_failure_releases_every_report_and_keeps_the_primary_error() {
+            let mut peer = Peer {
+                fail_calls: vec![1, 2],
+                ..Peer::default()
+            };
+            let error = with_report_cleanup(&mut peer, releases(), Peer::send, |peer| {
+                peer.send(&input_report(1, &[2, 0, 4, 0, 0, 0, 0, 0]))
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "send 1 failed");
+            assert_eq!(&peer.sent[1..], releases());
+        }
+
+        #[test]
+        fn cancellation_releases_all_reports_and_remains_a_cancellation() {
+            let mut peer = Peer {
+                fail_calls: vec![2],
+                ..Peer::default()
+            };
+            let error = with_report_cleanup(&mut peer, releases(), Peer::send, |peer| {
+                peer.send(&input_report(1, &[2, 0, 4, 0, 0, 0, 0, 0]))?;
+                Err(crate::signals::cancelled())
+            })
+            .unwrap_err();
+            assert!(crate::signals::is_cancel(&error));
+            assert_eq!(&peer.sent[1..], releases());
+        }
+
+        #[test]
+        fn normal_exit_attempts_all_releases_even_when_the_first_fails() {
+            let mut peer = Peer {
+                fail_calls: vec![1],
+                ..Peer::default()
+            };
+            let error =
+                with_report_cleanup(&mut peer, releases(), Peer::send, |_| Ok(())).unwrap_err();
+            assert_eq!(error.to_string(), "send 1 failed");
+            assert_eq!(peer.sent, releases());
+        }
     }
 }
