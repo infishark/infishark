@@ -6,6 +6,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::sync::OnceLock;
 
 use crate::error::{Error, Result};
+use crate::event_router::{EventRouter, RoutingError};
 
 use crate::demux::{Demuxer, Event};
 use crate::frame::{self, Frame};
@@ -36,7 +37,6 @@ impl Response {
 
 // A stuck stream must not grow without bound.
 const MAX_REASSEMBLY: usize = 4 * 1024 * 1024;
-const MAX_BUFFERED_EVENTS: usize = 1024;
 
 #[derive(Clone, Copy)]
 enum ResponseMode {
@@ -125,10 +125,8 @@ pub struct Transport<S> {
     flush_writes: bool,
     demux: Demuxer,
     seq: u16,
-    events: Vec<Frame>,
+    events: EventRouter,
     inbox: VecDeque<Frame>,
-    ev_acc: Vec<u8>,
-    ev_id: Option<u16>,
 }
 
 impl<S: Read + Write> Transport<S> {
@@ -150,10 +148,8 @@ impl<S: Read + Write> Transport<S> {
             flush_writes: true,
             demux: Demuxer::new(),
             seq: 0,
-            events: Vec::new(),
+            events: EventRouter::default(),
             inbox: VecDeque::new(),
-            ev_acc: Vec::new(),
-            ev_id: None,
         }
     }
 
@@ -170,75 +166,85 @@ impl<S: Read + Write> Transport<S> {
         &mut self.stream
     }
 
-    /// Buffered EVENT frames seen while awaiting responses (oldest first).
-    pub fn drain_events(&mut self) -> Vec<Frame> {
-        std::mem::take(&mut self.events)
+    /// Discard routed events, including their partial assemblies. Frames already
+    /// demuxed into the inbox remain for the next reader. No stream read or
+    /// partial wire-frame reset is performed.
+    pub fn drain_events(&mut self) {
+        self.events.discard_matching(|_| true);
     }
 
-    /// Block for the next complete event, reassembling multi-frame chunks.
-    /// returns (event_id, json_bytes)
+    /// Reset only selected event kinds, preserving other workflows' events.
+    pub(crate) fn drain_events_matching(&mut self, accepts: impl Fn(u16) -> bool) {
+        self.events.discard_matching(&accepts);
+        self.inbox.retain(|frame| {
+            frame.typ != PKT_EVENT
+                || frame.payload.len() < 2
+                || !accepts(u16::from_le_bytes([frame.payload[0], frame.payload[1]]))
+        });
+    }
+
+    /// Block for the oldest complete event, preserving first-fragment order.
+    /// At EOF, return remaining complete events before Closed even if an earlier
+    /// fragmented event is unfinished; partial assemblies remain retained.
     pub fn next_event(&mut self) -> Result<(u16, Vec<u8>)> {
-        let mut parked = Vec::new();
+        self.next_event_where(|_| true)
+    }
+
+    pub(crate) fn next_event_matching(&mut self, id: u16) -> Result<(u16, Vec<u8>)> {
+        self.next_event_where(|candidate| candidate == id)
+    }
+
+    /// Wait for the oldest matching event without consuming unrelated events.
+    /// Partial assemblies and queued events survive read timeouts.
+    pub(crate) fn next_event_where(
+        &mut self,
+        accepts: impl Fn(u16) -> bool,
+    ) -> Result<(u16, Vec<u8>)> {
         loop {
-            let f = if self.events.is_empty() {
-                match self.next_inbound() {
-                    Ok(f) => f,
-                    Err(e) => {
-                        self.restore_events(parked);
-                        return Err(e);
-                    }
-                }
-            } else {
-                self.events.remove(0)
-            };
-            if f.typ != PKT_EVENT || f.payload.len() < 3 {
-                continue;
-            }
-            let fid = u16::from_le_bytes([f.payload[0], f.payload[1]]);
-            if let Some(want) = self.ev_id {
-                if fid != want {
-                    if parked.len() + self.events.len() >= MAX_BUFFERED_EVENTS {
-                        self.ev_acc.clear();
-                        self.ev_id = None;
-                        self.inbox.push_front(f);
-                        self.restore_events(parked);
-                        return Err(Error::msg("too many buffered events"));
-                    }
-                    parked.push(f);
-                    continue;
-                }
-            } else {
-                self.ev_id = Some(fid);
-            }
-            self.ev_acc.extend_from_slice(&f.payload[3..]);
-            if self.ev_acc.len() > MAX_REASSEMBLY {
-                self.ev_acc.clear();
-                self.ev_id = None;
-                self.restore_events(parked);
-                return Err(Error::msg(format!(
-                    "event reassembly exceeded {MAX_REASSEMBLY} bytes"
-                )));
-            }
-            if f.payload[2] & RESP_MORE == 0 {
-                let id = self.ev_id.take().unwrap();
-                let body = std::mem::take(&mut self.ev_acc);
-                self.restore_events(parked);
-                return Ok((id, body));
+            if let Some(event) = self.poll_event_where(&accepts)? {
+                return Ok(event);
             }
         }
     }
 
-    fn restore_events(&mut self, mut parked: Vec<Frame>) {
-        parked.append(&mut self.events);
-        self.events = parked;
+    /// Route at most one inbound frame if no matching event is ready. Yielding
+    /// without a match lets callers check cancellation/deadlines even when other
+    /// event streams remain busy. No unrelated event is consumed.
+    pub(crate) fn poll_event_where(
+        &mut self,
+        accepts: impl Fn(u16) -> bool,
+    ) -> Result<Option<(u16, Vec<u8>)>> {
+        if let Some(event) = self.events.pop_matching(&accepts) {
+            return Ok(Some((event.id, event.body)));
+        }
+        let frame = match self.next_inbound() {
+            Ok(frame) => frame,
+            Err(Error::Closed) => {
+                return match self.events.pop_ready_matching(accepts) {
+                    Some(event) => Ok(Some((event.id, event.body))),
+                    None => Err(Error::Closed),
+                };
+            }
+            Err(error) => return Err(error),
+        };
+        if frame.typ == PKT_EVENT {
+            self.route_event(frame)?;
+        }
+        // Responses with no active transaction are stale, not device events.
+        Ok(self
+            .events
+            .pop_matching(accepts)
+            .map(|event| (event.id, event.body)))
     }
 
-    fn buffer_event(&mut self, frame: Frame) -> Result<()> {
-        if self.events.len() >= MAX_BUFFERED_EVENTS {
-            self.inbox.push_front(frame);
-            bail!("too many buffered events");
+    fn route_event(&mut self, frame: Frame) -> Result<()> {
+        if let Err(error) = self.events.push(&frame) {
+            if matches!(error, RoutingError::Capacity) {
+                // Retrying without consuming or draining cannot grow the queue.
+                self.inbox.push_front(frame);
+            }
+            return Err(error.into());
         }
-        self.events.push(frame);
         Ok(())
     }
 
@@ -292,91 +298,79 @@ impl<S: Read + Write> Transport<S> {
         }
     }
 
-    /// Send a command (opcode + raw arg bytes) and return the correlated,
-    /// reassembled response.
+    /// Send a command and return its correlated, validated whole response.
     pub fn transact(&mut self, opcode: u16, args: &[u8]) -> Result<Response> {
-        let seq = self.send_command(opcode, args)?;
-        let mut response = ResponseAssembler::new(opcode, ResponseMode::Whole);
-        loop {
-            let frame = self.next_inbound()?;
-            if (frame.typ == PKT_RESPONSE || frame.typ == PKT_ERROR) && frame.seq == seq {
-                if let Some((header, body)) = response.push(&frame)? {
-                    return Ok(Response {
-                        cmd: header.cmd,
-                        error: header.error,
-                        body,
-                    });
-                }
-            } else {
-                self.buffer_event(frame)?;
-            }
-        }
+        let (header, body) =
+            self.transact_routed(opcode, args, ResponseMode::Whole, |_| false, |_, _| {})?;
+        Ok(Response {
+            cmd: header.cmd,
+            error: header.error,
+            body,
+        })
     }
 
-    /// Like [`Self::transact`], but delivers EVENT frames to `on_event` as they
-    /// arrive instead of buffering them. Used by long commands (BLE MITM) that
-    /// emit progress while the response is still outstanding.
+    /// Deliver complete, reassembled events while a response is outstanding.
+    /// Events are delivered in first-fragment order, not fragment/completion order.
     pub fn transact_with_events(
         &mut self,
         opcode: u16,
         args: &[u8],
-        mut on_event: impl FnMut(u16, &[u8]),
+        on_event: impl FnMut(u16, &[u8]),
     ) -> Result<Response> {
-        self.transact_with_selective_events(opcode, args, |id, payload| {
-            on_event(id, payload);
-            true
-        })
+        self.transact_watching(opcode, args, |_| true, on_event)
     }
 
-    /// Deliver events while waiting for a response. The callback returns true
-    /// for consumed frames; false retains the original frame for `next_event`,
-    /// including its chunk flags for later reassembly.
-    pub(crate) fn transact_with_selective_events(
+    /// Watch selected event IDs; unrelated complete and partial events remain
+    /// available to event waiters, in their original order.
+    pub(crate) fn transact_watching(
         &mut self,
         opcode: u16,
         args: &[u8],
-        mut on_event: impl FnMut(u16, &[u8]) -> bool,
+        accepts: impl Fn(u16) -> bool,
+        on_event: impl FnMut(u16, &[u8]),
     ) -> Result<Response> {
-        let seq = self.send_command(opcode, args)?;
-        let mut response = ResponseAssembler::new(opcode, ResponseMode::Whole);
-        loop {
-            let frame = self.next_inbound()?;
-            if (frame.typ == PKT_RESPONSE || frame.typ == PKT_ERROR) && frame.seq == seq {
-                if let Some((header, body)) = response.push(&frame)? {
-                    return Ok(Response {
-                        cmd: header.cmd,
-                        error: header.error,
-                        body,
-                    });
-                }
-            } else if frame.typ == PKT_EVENT && frame.payload.len() >= 3 {
-                let id = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
-                if !on_event(id, &frame.payload[3..]) {
-                    self.buffer_event(frame)?;
-                }
-            } else {
-                self.buffer_event(frame)?;
-            }
-        }
+        let (header, body) =
+            self.transact_routed(opcode, args, ResponseMode::Whole, accepts, on_event)?;
+        Ok(Response {
+            cmd: header.cmd,
+            error: header.error,
+            body,
+        })
     }
 
-    /// Send a command and return the first correlated response frame.
+    /// Send a command and return the first correlated, validated response chunk.
     pub fn transact_chunk(
         &mut self,
         opcode: u16,
         args: &[u8],
     ) -> Result<(ResponseHeader, Vec<u8>)> {
+        self.transact_routed(opcode, args, ResponseMode::FirstChunk, |_| false, |_, _| {})
+    }
+
+    fn transact_routed(
+        &mut self,
+        opcode: u16,
+        args: &[u8],
+        mode: ResponseMode,
+        accepts: impl Fn(u16) -> bool,
+        mut on_event: impl FnMut(u16, &[u8]),
+    ) -> Result<(ResponseHeader, Vec<u8>)> {
+        self.events.begin_command();
         let seq = self.send_command(opcode, args)?;
-        let mut response = ResponseAssembler::new(opcode, ResponseMode::FirstChunk);
+        let mut response = ResponseAssembler::new(opcode, mode);
         loop {
             let frame = self.next_inbound()?;
             if (frame.typ == PKT_RESPONSE || frame.typ == PKT_ERROR) && frame.seq == seq {
                 if let Some(complete) = response.push(&frame)? {
                     return Ok(complete);
                 }
-            } else {
-                self.buffer_event(frame)?;
+            } else if frame.typ == PKT_EVENT {
+                self.route_event(frame)?;
+                while let Some(event) = self.events.pop_watched(&accepts) {
+                    on_event(event.id, &event.body);
+                }
             }
+            // Ignore stale responses from earlier, abandoned transactions.
         }
     }
 }
@@ -384,6 +378,7 @@ impl<S: Read + Write> Transport<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event_router::MAX_BUFFERED_EVENTS;
     use crate::protocol::{
         CMD_DEVICE_INFO, CMD_WIFI_SCAN, ERR_BUSY, EVT_SCAN_DONE, PKT_EVENT, RESP_JSON, RESP_MORE,
     };
@@ -518,7 +513,7 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].0, EVT_SCAN_DONE);
         assert_eq!(seen[0].1, b"{\"step\":\"connect\"}");
-        assert!(t.drain_events().is_empty());
+        assert_eq!(t.events.len(), 0);
     }
 
     #[test]
@@ -534,9 +529,8 @@ mod tests {
         let r = t.transact(CMD_WIFI_SCAN, b"").unwrap();
         assert_eq!(r.json(), "{\"count\":0}");
         assert_eq!(
-            t.drain_events().len(),
-            1,
-            "the event was buffered, not dropped"
+            t.next_event().unwrap(),
+            (EVT_SCAN_DONE, b"{\"kind\":\"wifi\"}".to_vec())
         );
     }
 
@@ -593,13 +587,14 @@ mod tests {
         let mut transport = Transport::new(MockStream::new(wire));
         let mut pairing = Vec::new();
         transport
-            .transact_with_selective_events(CMD_BLE_GATT_WRITE, b"", |id, body| {
-                if id != EVT_BLE_PAIR {
-                    return false;
-                }
-                pairing.push(body.to_vec());
-                true
-            })
+            .transact_watching(
+                CMD_BLE_GATT_WRITE,
+                b"",
+                |id| id == EVT_BLE_PAIR,
+                |_, body| {
+                    pairing.push(body.to_vec());
+                },
+            )
             .unwrap();
         assert_eq!(pairing, vec![b"pairing".to_vec()]);
         assert_eq!(
@@ -614,15 +609,15 @@ mod tests {
         for _ in 0..MAX_BUFFERED_EVENTS + 1 {
             wire.extend(event(2, RESP_JSON, b"{}"));
         }
+        wire.extend(event(1, RESP_JSON, b"}"));
         let mut t = Transport::new(MockStream::new(wire));
         let err = t.next_event().unwrap_err().to_string();
         assert!(err.contains("too many buffered events"), "{err}");
         assert_eq!(t.events.len(), MAX_BUFFERED_EVENTS);
-        assert!(t.ev_acc.is_empty());
-        assert!(t.ev_id.is_none());
         for _ in 0..MAX_BUFFERED_EVENTS + 1 {
-            assert_eq!(t.next_event().unwrap(), (2, b"{}".to_vec()));
+            assert_eq!(t.next_event_matching(2).unwrap(), (2, b"{}".to_vec()));
         }
+        assert_eq!(t.next_event().unwrap(), (1, b"{}".to_vec()));
     }
 
     #[test]
@@ -742,5 +737,21 @@ mod tests {
             };
             assert!(error.to_string().contains("opcode mismatch"));
         }
+    }
+
+    #[test]
+    fn watched_events_are_reassembled_and_delivered_in_start_order() {
+        let mut wire = event(1, RESP_JSON | RESP_MORE, b"{");
+        wire.extend(event(2, RESP_JSON, b"second"));
+        wire.extend(event(1, RESP_JSON, b"}"));
+        wire.extend(resp(0, CMD_DEVICE_INFO, ERR_OK, RESP_JSON, b"{}"));
+        let mut transport = Transport::new(MockStream::new(wire));
+        let mut seen = Vec::new();
+        transport
+            .transact_with_events(CMD_DEVICE_INFO, b"", |id, body| {
+                seen.push((id, body.to_vec()));
+            })
+            .unwrap();
+        assert_eq!(seen, vec![(1, b"{}".to_vec()), (2, b"second".to_vec())]);
     }
 }

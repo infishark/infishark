@@ -2,6 +2,7 @@
 
 #[macro_use]
 mod error;
+mod event_router;
 
 pub mod client;
 pub mod company;

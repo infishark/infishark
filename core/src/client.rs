@@ -183,9 +183,10 @@ impl Device {
                 }))?;
             }
             let mut terminal = None;
-            let resp = self.transport.transact_with_events(
+            let resp = self.transport.transact_watching(
                 protocol::CMD_WIFI_MITM,
                 &local_args(&start),
+                |id| id == protocol::EVT_WIFI_MITM,
                 |id, payload| {
                     if id == protocol::EVT_WIFI_MITM {
                         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) {
@@ -222,8 +223,11 @@ impl Device {
             }
             let deadline = Instant::now() + Duration::from_secs(30);
             while Instant::now() < deadline {
-                match self.next_event() {
-                    Ok((protocol::EVT_WIFI_MITM, payload)) => {
+                match self
+                    .transport
+                    .poll_event_where(|id| id == protocol::EVT_WIFI_MITM)
+                {
+                    Ok(Some((protocol::EVT_WIFI_MITM, payload))) => {
                         let v: serde_json::Value = serde_json::from_slice(&payload)?;
                         let phase = v.get("phase").and_then(|x| x.as_str()).unwrap_or("");
                         on_event(v.clone());
@@ -701,9 +705,10 @@ impl Device {
         mut on_event: impl FnMut(serde_json::Value),
     ) -> Result<serde_json::Value> {
         let args = spec.to_string();
-        let resp = self.transport.transact_with_events(
+        let resp = self.transport.transact_watching(
             protocol::CMD_BLE_MITM,
             args.as_bytes(),
+            |id| id == protocol::EVT_BLE_MITM,
             |id, payload| {
                 if id == protocol::EVT_BLE_MITM {
                     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) {
@@ -786,17 +791,14 @@ impl Device {
         let mut last = Error::msg("gatt connect failed");
         let n = tries.max(1);
         for attempt in 0..n {
-            let resp = self.transport.transact_with_selective_events(
+            let resp = self.transport.transact_watching(
                 protocol::CMD_BLE_GATT_CONNECT,
                 args.as_bytes(),
-                |id, payload| {
-                    if id != protocol::EVT_BLE_PAIR {
-                        return false;
-                    }
+                |id| id == protocol::EVT_BLE_PAIR,
+                |_, payload| {
                     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) {
                         on_event(&v);
                     }
-                    true
                 },
             );
             let err = match resp {
@@ -1063,17 +1065,16 @@ impl Device {
         mut on_event: impl FnMut(&serde_json::Value),
     ) -> Result<serde_json::Value> {
         let args = spec.to_string();
-        let resp =
-            self.transport
-                .transact_with_selective_events(opcode, args.as_bytes(), |id, payload| {
-                    if id != protocol::EVT_BLE_PAIR {
-                        return false;
-                    }
-                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) {
-                        on_event(&v);
-                    }
-                    true
-                })?;
+        let resp = self.transport.transact_watching(
+            opcode,
+            args.as_bytes(),
+            |id| id == protocol::EVT_BLE_PAIR,
+            |_, payload| {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) {
+                    on_event(&v);
+                }
+            },
+        )?;
         check(&resp)?;
         if resp.body.is_empty() {
             return Ok(serde_json::json!({}));
