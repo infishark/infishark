@@ -1416,6 +1416,20 @@ enum GattCmd {
 }
 
 fn main() -> ExitCode {
+    // Windows gives the main thread a 1 MiB stack. Debug builds of this CLI
+    // overflow that while clap parses the command tree, including `--version`.
+    // Run on a larger stack so debug and release behave the same.
+    const CLI_STACK: usize = 8 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("infishark".into())
+        .stack_size(CLI_STACK)
+        .spawn(cli_main)
+        .expect("failed to start CLI thread")
+        .join()
+        .unwrap_or(ExitCode::FAILURE)
+}
+
+fn cli_main() -> ExitCode {
     let cli = Cli::parse();
     match run(&cli) {
         Ok(()) => ExitCode::SUCCESS,

@@ -16,22 +16,45 @@ pub fn open_device(
         Some(p) => p.to_string(),
         None => auto_select()?,
     };
-    let stream = serialport::new(&path, BAUD)
-        .timeout(Duration::from_millis(timeout_ms))
-        .open()
-        .with_context(|| format!("opening serial port {path}"))?;
+    let stream =
+        open_port(&path, timeout_ms).with_context(|| format!("opening serial port {path}"))?;
     Ok((path, Transport::new_unbuffered(stream)))
 }
 
 /// Device-info JSON if a Nano answers on this path.
 pub fn probe_device_info(path: &str, timeout_ms: u64) -> Option<serde_json::Value> {
-    let stream = serialport::new(path, BAUD)
-        .timeout(Duration::from_millis(timeout_ms))
-        .open()
-        .ok()?;
+    let stream = open_port(path, timeout_ms).ok()?;
     probe_stream(stream, |stream| {
         let _ = stream.clear(serialport::ClearBuffer::Output);
     })
+}
+
+fn open_port(path: &str, timeout_ms: u64) -> serialport::Result<Box<dyn SerialPort>> {
+    serialport::new(path, port_baud(path))
+        .timeout(Duration::from_millis(timeout_ms))
+        .open()
+}
+
+fn port_baud(path: &str) -> u32 {
+    // macOS sets baud with IOSSIOSPEED. Pseudo-terminals reject that ioctl with
+    // ENOTTY, and serialport documents baud 0 for those devices. USB nodes keep
+    // the Nano rate.
+    #[cfg(target_os = "macos")]
+    if is_macos_pty(path) {
+        return 0;
+    }
+    let _ = path;
+    BAUD
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn is_macos_pty(path: &str) -> bool {
+    // Slave ptys are `/dev/ttys000`. USB dial-in nodes are `/dev/tty.usbmodem…`.
+    path.strip_prefix("/dev/ttys")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()))
+        || path
+            .strip_prefix("/dev/ptys")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 fn probe_stream<S: std::io::Read + std::io::Write>(
@@ -174,6 +197,28 @@ mod tests {
             !closed_with_pending.get(),
             "closing with queued USB output can block indefinitely"
         );
+    }
+
+    #[test]
+    fn macos_pty_names_are_distinct_from_usb_tty_nodes() {
+        assert!(super::is_macos_pty("/dev/ttys000"));
+        assert!(super::is_macos_pty("/dev/ttys00a"));
+        assert!(super::is_macos_pty("/dev/ptys000"));
+        assert!(!super::is_macos_pty("/dev/tty.usbmodem13377"));
+        assert!(!super::is_macos_pty("/dev/cu.usbmodem13377"));
+        assert!(!super::is_macos_pty("/dev/ttyUSB0"));
+        assert!(!super::is_macos_pty("/dev/ttys"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reopening_a_pty_slave_by_name_succeeds() {
+        use serialport::SerialPort;
+        let (_master, slave) = serialport::TTYPort::pair().unwrap();
+        let name = slave.name().expect("pty slave name");
+        drop(slave);
+        let (path, _transport) = super::open_device(Some(&name), 200).expect("reopen pty slave");
+        assert_eq!(path, name);
     }
 
     #[test]
